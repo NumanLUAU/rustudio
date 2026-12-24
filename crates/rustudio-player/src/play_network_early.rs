@@ -59,7 +59,7 @@ impl Guest {
         let EarlyPlace { services, player } = place;
         let began = Instant::now();
         // (no host: the editor's plugins load once the place is there)
-        if let Err(e) = Self::join(game, services, player, None, self.local_avatar.clone()) {
+        if let Err(e) = Self::join(game, services, player, None, self.local_avatar.clone(), self.untrusted.is_some()) {
             game.warn(format!("The client starts with its place: {e}"));
             self.forget_early(game);
             return;
@@ -127,10 +127,10 @@ impl Guest {
         host: Option<&mut dyn GameHost>,
         avatar: Option<rustudio_engine::avatar::AvatarLook>,
     ) -> Result<(), String> {
-        let Some(early) = self.early.take() else { return Self::join(game, place, player, host, avatar) };
+        let Some(early) = self.early.take() else { return Self::join(game, place, player, host, avatar, self.untrusted.is_some()) };
         if !game.play.as_ref().is_some_and(|s| early.fits(s, &place)) {
             self.forget_early(game);
-            return Self::join(game, place, player, host, avatar);
+            return Self::join(game, place, player, host, avatar, self.untrusted.is_some());
         }
         if !place.class_of(player).is_some_and(|c| c == "Player") {
             return Err("Missing joining player".into());
@@ -145,6 +145,7 @@ impl Guest {
             s.player = player;
             if let Some(w) = s.client.as_mut().and_then(|side| side.world.as_mut()) {
                 w.groups = groups;
+                w.untrusted_server = self.untrusted.is_some();
                 w.avatar = avatar;
             }
         }

@@ -48,6 +48,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 Some(Variant::Int64(v))=>*v as u64,Some(Variant::Int32(v))=>*v as u64,_=>0};
             (id("PlaceId"),id("GameId"))
         };
+        // An unknown server must not send this player into other places.
+        if world(lua)?.untrusted_server {
+            return Ok(false);
+        }
         Ok(crate::play_teleport::request(crate::play_teleport::Request{
             place_id:place,universe_id:universe,source_place_id,source_universe_id,data_json:data,reserved,user_ids:users}))
     })?)?;

@@ -28,6 +28,16 @@ mod streams;
 mod simulation;
 #[path = "play_wire.rs"]
 pub(super) mod wire;
+#[path = "play_network_dedicated.rs"]
+pub(in crate::play) mod dedicated;
+#[path = "play_network_strict.rs"]
+mod strict;
+#[cfg(test)]
+#[path = "play_network_hardening_tests.rs"]
+mod hardening_tests;
+pub(crate) use dedicated::ServerPolicy;
+use dedicated::Dedicated;
+use crate::play::PlayerIdentity;
 use wire::{decode, decode_within, encode, Call, CallKind, Motion, ToHost, Update};
 
 /// Largest frame a guest may send, compressed or not; a compressed one may
@@ -45,6 +55,8 @@ const LOCAL_STREAM_BACKPRESSURE_LIMIT: usize = 2;
 
 pub(crate) enum Network {
     Host(Listener, Vec<Peer>),
+    /// A server with no local player; peers come from `admit`.
+    Dedicated(Box<Dedicated>),
     Guest(Guest),
 }
 
@@ -235,15 +247,16 @@ impl PeerLink {
         }
     }
 
-    fn recv(&self, joined: bool) -> Result<Option<(ToHost, usize)>, String> {
+    /// The next packet and its decoded size, which may be at most `limit`.
+    fn recv(&self, joined: bool, limit: usize) -> Result<Option<(ToHost, usize)>, String> {
         match self {
             Self::Quic(link) => {
                 let Some(data) = link.recv()? else { return Ok(None) };
                 if !joined || data.len() > MAX_GUEST_PACKET_BYTES {
                     return Err("invalid client packet".into());
                 }
-                let bytes = data.len();
-                let msg = decode_within::<ToHost>(&data, MAX_GUEST_FRAME_BYTES)?;
+                let msg = decode_within::<ToHost>(&data, limit)?;
+                let bytes = wire::decoded_len(&data);
                 Ok(Some((msg, bytes)))
             }
             Self::Local { rx, .. } => match rx.try_recv() {
@@ -303,10 +316,14 @@ impl GuestLink {
         }
     }
 
-    fn recv(&self) -> Result<Option<HostMsg>, String> {
+    fn recv(&self, untrusted: bool) -> Result<Option<HostMsg>, String> {
         match self {
             Self::Quic(link) => match link.recv()? {
-                Some(buf) => Ok(Some(HostMsg::Update(Box::new(decode::<Update>(&buf)?)))),
+                Some(buf) => Ok(Some(HostMsg::Update(Box::new(if untrusted {
+                    decode_within::<Update>(&buf, wire::UNTRUSTED_FRAME_BYTES)?
+                } else {
+                    decode::<Update>(&buf)?
+                })))),
                 None => Ok(None),
             },
             Self::Local { rx, in_flight, .. } => match rx.try_recv() {
@@ -347,6 +364,8 @@ pub(crate) struct Peer {
     /// The host's clock at the last publish, and its last step.
     host_time: f64,
     host_step: f32,
+    /// The checks of a dedicated server.
+    strict: Option<Box<strict::Strict>>,
 }
 
 /// A large place's join snapshot crossing in several frames. The snapshot
@@ -447,6 +466,7 @@ impl Peer {
             kick_sent: false,
             host_time: 0.0,
             host_step: 0.0,
+            strict: None,
         }
     }
 
@@ -985,6 +1005,8 @@ pub(crate) struct Guest {
     /// preventing continuous 60+ Hz telemetry remotes from accelerating the
     /// 60 Hz server while keeping discrete click/ability remotes low-latency.
     last_call_host_wake: Option<Instant>,
+    /// The server is someone's we do not know (`guest_from_link`).
+    untrusted: Option<wire::Untrusted>,
 }
 
 impl Guest {
@@ -1041,6 +1063,7 @@ impl Guest {
             last_recv_drain_ms: 0.0,
             last_host_msgs_drained: 0,
             last_call_host_wake: None,
+            untrusted: None,
         }
     }
 
@@ -1089,6 +1112,38 @@ impl Network {
         Ok(Self::Guest(Guest::new(GuestLink::Quic(link), None)))
     }
 
+    pub(crate) fn host_dedicated(policy: ServerPolicy) -> Network {
+        Network::Dedicated(Box::new(Dedicated::new(policy)))
+    }
+
+    /// A guest of a server that is not trusted: nothing it sends runs as
+    /// bytecode, reaches the web or goes where a Roblox server's could not.
+    pub(crate) fn guest_from_link(link: Link) -> Network {
+        let mut guest = Guest::new(GuestLink::Quic(link), None);
+        guest.untrusted = Some(Default::default());
+        Network::Guest(guest)
+    }
+
+    /// Adds a signed-in player to a dedicated server; returns its peer id.
+    pub(crate) fn admit(
+        &mut self,
+        game: &mut Game,
+        host: &mut dyn GameHost,
+        link: Link,
+        identity: PlayerIdentity,
+    ) -> Result<u64, String> {
+        let Network::Dedicated(server) = self else { return Err("not a dedicated server".into()) };
+        server.admit(game, host, link, identity)
+    }
+
+    pub(crate) fn peer_ids(&self) -> Vec<u64> {
+        match self {
+            Network::Host(_, peers) => peers.iter().map(Peer::id).collect(),
+            Network::Dedicated(server) => server.peers.iter().map(Peer::id).collect(),
+            Network::Guest(_) => Vec::new(),
+        }
+    }
+
     pub fn tick(
         &mut self,
         game: &mut Game,
@@ -1119,59 +1174,14 @@ impl Network {
                         peers.push(Peer::new(id, PeerLink::Quic(link)));
                     }
                 }
-                for publish in [false, true] {
-                    if publish {
-                        game.play_tick(ctx, dt, host, true, shift);
-                    }
-                    if !peers.is_empty() && (publish || game.has_pending_play_physics()) {
-                        game.wait_for_play_physics();
-                    }
-                    peers.retain_mut(|peer| {
-                        let Some(slot) = game
-                            .play
-                            .as_ref()
-                            .and_then(|p| p.client_ids.iter().position(|&id| id == peer.id))
-                        else {
-                            if let Some(s) = game.play.as_mut() {
-                                peer.bodies.release(s);
-                            }
-                            return false;
-                        };
-                        game.server_front();
-                        game.swap_client(slot);
-                        let result = if publish {
-                            let schemas = input::schemas(game, &mut peer.sent_fields);
-                            let ack = peer.targets.capture(game);
-                            peer.publish(game.play.as_mut().unwrap(), schemas, ack)
-                        } else {
-                            let mut actions = Vec::new();
-                            let r = {
-                                let server_doc = &game.doc;
-                                peer.receive(game.play.as_mut().unwrap(), server_doc, &mut actions)
-                            };
-                            if r.is_ok() && !actions.is_empty() {
-                                game.apply_peer_actions(actions);
-                            }
-                            r
-                        };
-                        if let Err(e) = result {
-                            {
-                                let Game { doc, play, .. } = game;
-                                if let Some(s) = play.as_mut() {
-                                    peer.bodies.release(s);
-                                    if s.client_count <= 1 {
-                                        s.physics.clear_remote_client_link(doc);
-                                    }
-                                }
-                            }
-                            game.shown_front();
-                            game.info(format!("Play peer {} left ({e})", peer.id));
-                            game.remove_play_client(slot, host);
-                            return false;
-                        }
-                        game.shown_front();
-                        true
-                    });
+                run_peers(game, host, ctx, dt, shift, peers);
+                Ok(())
+            }
+            Network::Dedicated(server) => {
+                server.start(game, host)?;
+                if game.play.is_some() {
+                    run_peers(game, host, ctx, dt, shift, &mut server.peers);
+                    server.drop_kicked(game, host);
                 }
                 Ok(())
             }
@@ -1183,6 +1193,71 @@ impl Network {
 fn fire_persistent_loaded(rt: &rustudio_engine::runtime::Runtime) {
     if let Some(ws) = rt.world_mut().and_then(|w| w.d().workspace()) {
         rt.fire(ws, "PersistentLoaded", Vec::new());
+    }
+}
+
+/// One server tick: peers' input, the game, then what each peer should see.
+fn run_peers(
+    game: &mut Game,
+    host: &mut dyn GameHost,
+    ctx: &egui::Context,
+    dt: f32,
+    shift: bool,
+    peers: &mut Vec<Peer>,
+) {
+    for publish in [false, true] {
+        if publish {
+            game.play_tick(ctx, dt, host, true, shift);
+        }
+        if !peers.is_empty() && (publish || game.has_pending_play_physics()) {
+            game.wait_for_play_physics();
+        }
+        peers.retain_mut(|peer| {
+            let Some(slot) = game
+                .play
+                .as_ref()
+                .and_then(|p| p.client_ids.iter().position(|&id| id == peer.id))
+            else {
+                if let Some(s) = game.play.as_mut() {
+                    peer.bodies.release(s);
+                }
+                return false;
+            };
+            game.server_front();
+            game.swap_client(slot);
+            let result = if publish {
+                let schemas = input::schemas(game, &mut peer.sent_fields);
+                let ack = peer.targets.capture(game);
+                peer.publish(game.play.as_mut().unwrap(), schemas, ack)
+            } else {
+                let mut actions = Vec::new();
+                let r = {
+                    let server_doc = &game.doc;
+                    peer.receive(game.play.as_mut().unwrap(), server_doc, &mut actions)
+                };
+                if r.is_ok() && !actions.is_empty() {
+                    game.apply_peer_actions(actions);
+                }
+                r
+            };
+            if let Err(e) = result {
+                {
+                    let Game { doc, play, .. } = game;
+                    if let Some(s) = play.as_mut() {
+                        peer.bodies.release(s);
+                        if s.client_count <= 1 {
+                            s.physics.clear_remote_client_link(doc);
+                        }
+                    }
+                }
+                game.shown_front();
+                game.info(format!("Play peer {} left ({e})", peer.id));
+                game.remove_play_client(slot, host);
+                return false;
+            }
+            game.shown_front();
+            true
+        });
     }
 }
 
@@ -1528,6 +1603,16 @@ impl Peer {
         } else {
             None
         };
+        if let Some(strict) = self.strict.as_mut() {
+            use rustudio_engine::runtime::PeerCharImpulse as Impulse;
+            for imp in &proxy.char_owner.pending_impulses {
+                match imp {
+                    Impulse::SetLinear { vel, .. } => strict.boost(*vel),
+                    Impulse::AddLinear { delta, .. } => strict.boost(*delta),
+                    _ => {}
+                }
+            }
+        }
         let char_impulses: Vec<wire::ServerCharImpulse> = proxy
             .char_owner
             .pending_impulses
@@ -1608,9 +1693,22 @@ impl Peer {
     ) -> Result<(), String> {
         let mut bytes = 0;
         let limit = if self.link.is_local() { 64 } else { 32 };
+        let max_frame = if self.strict.is_some() { strict::MAX_CLIENT_FRAME } else { MAX_GUEST_FRAME_BYTES };
         for _ in 0..limit {
-            let Some((packet, nbytes)) = self.link.recv(self.joined)? else { break };
+            // Checked first: a refused packet cost its decoding too.
+            if bytes >= 1024 * 1024 {
+                break;
+            }
+            let Some((packet, nbytes)) = self.link.recv(self.joined, max_frame)? else { break };
             bytes += nbytes;
+            if self.strict.as_mut().is_some_and(|strict| !strict.spend_bytes(nbytes)) {
+                return Err("the client sent too much data".into());
+            }
+            let packet = match self.strict.as_mut() {
+                Some(strict) => strict.screen(s, server_doc, packet),
+                None => Some(packet),
+            };
+            let Some(packet) = packet else { continue };
             let char_server_owned = s.character_server_owned(server_doc);
             let w = s
                 .client
@@ -1890,7 +1988,8 @@ impl Peer {
                         .into_iter()
                         .take(32)
                         .filter_map(|(wr, xf)| {
-                            valid_xf(&xf)
+                            // Only the character's own parts: these are written to the world.
+                            (valid_xf(&xf) && s.map.c2s.get(&wr).is_some_and(|&sr| server_doc.is_ancestor(server_model, sr)))
                                 .then(|| s.map.c2s.get(&wr).map(|&sr| (sr, xf.orthonormalized())))
                                 .flatten()
                         })
@@ -2008,9 +2107,6 @@ impl Peer {
                     }
                 }
             }
-            if bytes >= 1024 * 1024 {
-                break;
-            }
         }
         Ok(())
     }
@@ -2070,6 +2166,7 @@ impl Guest {
         player: Ref,
         host: Option<&mut dyn GameHost>,
         local_avatar: Option<rustudio_engine::avatar::AvatarLook>,
+        untrusted: bool,
     ) -> Result<(), String> {
         if !mirror.class_of(player).is_some_and(|c| c == "Player") {
             return Err("Missing joining player".into());
@@ -2106,6 +2203,7 @@ impl Guest {
         w.groups = rustudio_core::collision_groups::shared_from_place(&mirror);
         w.avatar = local_avatar;
         w.authority = authority;
+        w.untrusted_server = untrusted;
         w.guest_touch_interest = Some(Vec::new());
         if !authority.server {
             w.guest_writes = Some(Default::default());
@@ -2221,6 +2319,9 @@ impl Guest {
     }
 
     fn deliver(&mut self, game: &mut Game, host: &mut dyn GameHost, mut frame: Update) -> Result<(), String> {
+        if let Some(screen) = self.untrusted.as_mut() {
+            screen.screen(&mut frame.changes);
+        }
         if let Some((player, acc)) = self.bootstrap.as_mut() {
             // The rest of a chunked join snapshot: nothing else travels
             // with it, and the guest joins on its last frame.
@@ -2236,7 +2337,7 @@ impl Guest {
             let mirror = acc.finish()?;
             let local_host = self.link.is_local().then_some(host);
             let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
-            Self::join(game, mirror, player, local_host, avatar)?;
+            Self::join(game, mirror, player, local_host, avatar, self.untrusted.is_some())?;
             if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
                 s.client_tag.clone_from(tag);
             }
@@ -2262,7 +2363,7 @@ impl Guest {
             let mirror = wire::bootstrap(title, std::mem::take(&mut frame.changes))?;
             let local_host = self.link.is_local().then_some(host);
             let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
-            Self::join(game, mirror, player, local_host, avatar)?;
+            Self::join(game, mirror, player, local_host, avatar, self.untrusted.is_some())?;
             if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
                 s.client_tag.clone_from(tag);
             }
@@ -2807,7 +2908,7 @@ impl Guest {
             if delivered > 0 && game.play.is_some() && start.elapsed() >= budget {
                 break;
             }
-            let Some(msg) = self.link.recv()? else { break };
+            let Some(msg) = self.link.recv(self.untrusted.is_some())? else { break };
             live |= Self::msg_has_live_gameplay(&msg);
             {
                 let _s = rustudio_core::bench::scope("guest_deliver_msg");
@@ -2861,7 +2962,7 @@ impl Guest {
                     }
                 }
             }
-            let Some(msg) = self.link.recv()? else { break };
+            let Some(msg) = self.link.recv(self.untrusted.is_some())? else { break };
             host_msgs_drained += 1;
             {
                 let _s = rustudio_core::bench::scope("guest_deliver_msg");
@@ -4296,7 +4397,7 @@ mod join_tests {
             .collect();
         let mut game = Game::new(None);
         game.fixed_dt = Some(1.0 / 60.0);
-        Guest::join(&mut game, mirror, player, None, None).unwrap();
+        Guest::join(&mut game, mirror, player, None, None, false).unwrap();
         game.shown_front();
         let (_peer, link) = local_pair();
         let mut guest = Guest::new_local(link, "Player1".into(), None);

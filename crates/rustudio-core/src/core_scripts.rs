@@ -108,12 +108,16 @@ pub fn patch_path() -> Option<PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
     crate::default_scripts::studio_dir()
         .map(|d| d.join(PATCH))
-        .filter(|p| p.is_file())
+        .filter(|p| p.is_file() || crate::studio_vfs::exists_vfs_path(p))
 }
 
 /// Studio's BuiltInPlugins/Optimized_Embedded_Signature directory, when present
 /// (`RUSTUDIO_BUILTIN_PLUGINS_DIR` overrides `default_scripts::studio_dir()`).
 pub fn builtin_plugins_dir() -> Option<PathBuf> {
+    // An exported game runs no plugins.
+    if crate::embedded::active() {
+        return None;
+    }
     if let Ok(p) = std::env::var("RUSTUDIO_BUILTIN_PLUGINS_DIR") {
         if !p.is_empty() {
             let p = PathBuf::from(p);
@@ -241,9 +245,13 @@ pub fn install_cached(doc: &mut Document, path: &Path) -> Result<(Installed, boo
 /// whether it was.
 #[cfg(not(target_arch = "wasm32"))]
 fn fill_cache(cache: &mut Option<CachedPatch>, path: &Path) -> Result<bool, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mtime = meta.modified().ok();
-    let len = meta.len();
+    let (mtime, len) = match crate::studio_vfs::read_vfs_path(path) {
+        Some(bytes) => (None, bytes.len() as u64),
+        None => {
+            let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            (meta.modified().ok(), meta.len())
+        }
+    };
     let hit = cache.as_ref().is_some_and(|c| c.path == path && c.mtime == mtime && c.len == len);
     if !hit {
         let Patch { mut dom, bytecode } = read(path)?;
@@ -277,6 +285,9 @@ pub fn prefetch(path: PathBuf) {
 }
 
 pub fn read(path: &Path) -> Result<Patch, String> {
+    if let Some(bytes) = crate::studio_vfs::read_vfs_path(path) {
+        return decode(&bytes);
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode(&bytes)
 }

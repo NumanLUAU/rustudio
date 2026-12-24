@@ -192,6 +192,11 @@ impl Editor {
                 (edit && self.game.doc.kind == rustudio_core::doc::DocKind::Place, None)
             }
             "export_project" => (edit, None),
+            "export_game" => (
+                edit && cfg!(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))
+                    && self.game.doc.kind == rustudio_core::doc::DocKind::Place,
+                None,
+            ),
             "project_settings" => (edit && (self.project.is_some() || self.file_sync.is_attached()), None),
             "experience_settings" | "account" | "add_account" => (true, None),
             a if a.starts_with("experience_settings:") => (true, None),
@@ -594,6 +599,8 @@ impl Editor {
             "open" => self.request(PendingAction::Open(None)),
             "open_folder" => self.request(PendingAction::OpenFolder),
             "export_project" => self.open_export_dialog(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            "export_game" => self.open_game_export(),
             "project_settings" => self.open_settings_dialog(),
             #[cfg(not(target_arch = "wasm32"))]
             "version_history" => {

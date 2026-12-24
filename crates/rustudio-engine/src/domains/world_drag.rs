@@ -50,7 +50,7 @@ use crate::ltypes::*;
 use rustudio_core::math::Xform;
 use crate::runtime::*;
 
-/// One drag in progress (per document: the server's).
+/// One drag in progress on the server's document: at most one per player.
 #[derive(Clone)]
 struct Drag {
     det: Ref,
@@ -69,7 +69,8 @@ struct Drag {
 }
 
 thread_local! {
-    static DRAGS: RefCell<HashMap<u64, Drag>> = RefCell::new(HashMap::new());
+    /// Keyed by (document, player), so a player only steers their own drag.
+    static DRAGS: RefCell<HashMap<(u64, Ref), Drag>> = RefCell::new(HashMap::new());
 }
 
 const IDENT: Xform = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
@@ -173,6 +174,8 @@ pub fn start(lua: &Lua, part: Ref, player: Ref, ray: &LRay, view: Xform, hit: Ve
         }
         _ => {}
     }
+    // Releases this player's old drag first, so its anchoring is restored.
+    end(lua, player)?;
     let (drag, unanchored_geo) = {
         let w = world(lua)?;
         let d = w.d();
@@ -205,10 +208,10 @@ pub fn start(lua: &Lua, part: Ref, player: Ref, ray: &LRay, view: Xform, hit: Ve
     }
     store_prop(lua, det, "DragFrame", Variant::CFrame(IDENT.to_cframe()))?;
     let id = world(lua)?.d().id;
-    DRAGS.with(|m| m.borrow_mut().insert(id, drag));
+    DRAGS.with(|m| m.borrow_mut().insert((id, player), drag));
     // Studio runs the motion (style function, constraint functions) for the
     // press itself: DragFrame is set when DragStart fires.
-    apply_motion(lua, ray, view, mode)?;
+    apply_motion(lua, player, ray, view, mode)?;
     let args = event_args(lua, "DragStart", player, ray, view, Some((hit_frame(hit, normal), part)), mode)?;
     world(lua)?.fire(det, "DragStart", args);
     Ok(Some(det))
@@ -250,11 +253,11 @@ fn trackball(o: Vec3, d: Vec3, c: Vec3, r: f32) -> Vec3 {
     q - n * (r * r / (2.0 * q2.sqrt()))
 }
 
-/// Server: the cursor moved. Computes the new DragFrame, moves, fires.
-pub fn motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<()> {
+/// Server: `player`'s cursor moved. Computes the new DragFrame, moves, fires.
+pub fn motion(lua: &Lua, player: Ref, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<()> {
     let id = world(lua)?.d().id;
-    let Some(dr) = DRAGS.with(|m| m.borrow().get(&id).cloned()) else { return Ok(()) };
-    if !apply_motion(lua, ray, view, mode)? {
+    let Some(dr) = DRAGS.with(|m| m.borrow().get(&(id, player)).cloned()) else { return Ok(()) };
+    if !apply_motion(lua, player, ray, view, mode)? {
         return Ok(());
     }
     let args = event_args(lua, "DragContinue", dr.player, ray, view, None, mode)?;
@@ -264,9 +267,9 @@ pub fn motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<()
 
 /// The new DragFrame for a cursor ray, applied (moves / goals). False when
 /// a Scriptable detector has no style function (no motion, no event).
-fn apply_motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<bool> {
+fn apply_motion(lua: &Lua, player: Ref, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<bool> {
     let id = world(lua)?.d().id;
-    let Some(dr) = DRAGS.with(|m| m.borrow().get(&id).cloned()) else { return Ok(false) };
+    let Some(dr) = DRAGS.with(|m| m.borrow().get(&(id, player)).cloned()) else { return Ok(false) };
     let o = ray.origin;
     let dir = ray.direction.normalize_or(Vec3::NEG_Z);
     let (style, s) = {
@@ -274,7 +277,7 @@ fn apply_motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<
         let d = w.d();
         if !d.exists(dr.det) {
             drop(w);
-            end(lua)?;
+            end(lua, player)?;
             return Ok(false);
         }
         let (a, _) = axes(d, dr.det);
@@ -359,7 +362,7 @@ fn apply_motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<
         }
     }
     DRAGS.with(|m| {
-        if let Some(e) = m.borrow_mut().get_mut(&id) {
+        if let Some(e) = m.borrow_mut().get_mut(&(id, player)) {
             e.frame = frame;
         }
     });
@@ -401,10 +404,10 @@ fn apply_motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<
     Ok(true)
 }
 
-/// Server: the button was released (or the detector went away).
-pub fn end(lua: &Lua) -> mlua::Result<()> {
+/// Server: `player` released the button, left, or the detector went away.
+pub fn end(lua: &Lua, player: Ref) -> mlua::Result<()> {
     let id = world(lua)?.d().id;
-    let Some(dr) = DRAGS.with(|m| m.borrow_mut().remove(&id)) else { return Ok(()) };
+    let Some(dr) = DRAGS.with(|m| m.borrow_mut().remove(&(id, player))) else { return Ok(()) };
     rustudio_physics::physics::live::set_drag(id, dr.part, None);
     let exists = world(lua)?.d().exists(dr.part);
     if let (Some(was), true) = (dr.restore_anchor, exists) {
@@ -417,31 +420,31 @@ pub fn end(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// The detector being dragged on this document, if any.
-pub fn active(lua: &Lua) -> Option<Ref> {
+/// Whether `player` has a drag in progress here.
+pub fn active(lua: &Lua, player: Ref) -> Option<Ref> {
     let id = world(lua).ok()?.d().id;
-    DRAGS.with(|m| m.borrow().get(&id).map(|d| d.det))
+    DRAGS.with(|m| m.borrow().get(&(id, player)).map(|d| d.det))
 }
 
-/// Script: DragDetector:RestartDrag() — the drag starts again from where
-/// the pivot is now (new start pivot and reference, DragFrame identity).
+/// Script: DragDetector:RestartDrag(). Every drag of `det` starts again from
+/// where the pivot is now (new start pivot and reference, DragFrame identity).
 pub fn restart(lua: &Lua, det: Ref) -> mlua::Result<()> {
     let id = world(lua)?.d().id;
-    let Some(mut dr) = DRAGS.with(|m| m.borrow().get(&id).cloned()) else { return Ok(()) };
-    if dr.det != det {
-        return Ok(());
+    let drags: Vec<Drag> =
+        DRAGS.with(|m| m.borrow().iter().filter(|(k, d)| k.0 == id && d.det == det).map(|(_, d)| d.clone()).collect());
+    for mut dr in drags {
+        {
+            let w = world(lua)?;
+            let d = w.d();
+            let now = if is_part(d, dr.pivot_inst) { part_pivot(d, dr.pivot_inst).unwrap_or(IDENT) } else { model_pivot(&w, dr.pivot_inst) };
+            dr.hit = now.apply(dr.start_pivot.inverse().apply(dr.hit));
+            dr.start_pivot = now;
+            dr.reference = reference_frame(&w, det);
+            dr.frame = IDENT;
+        }
+        store_prop(lua, det, "DragFrame", Variant::CFrame(IDENT.to_cframe()))?;
+        DRAGS.with(|m| m.borrow_mut().insert((id, dr.player), dr));
     }
-    {
-        let w = world(lua)?;
-        let d = w.d();
-        let now = if is_part(d, dr.pivot_inst) { part_pivot(d, dr.pivot_inst).unwrap_or(IDENT) } else { model_pivot(&w, dr.pivot_inst) };
-        dr.hit = now.apply(dr.start_pivot.inverse().apply(dr.hit));
-        dr.start_pivot = now;
-        dr.reference = reference_frame(&w, det);
-        dr.frame = IDENT;
-    }
-    store_prop(lua, det, "DragFrame", Variant::CFrame(IDENT.to_cframe()))?;
-    DRAGS.with(|m| m.borrow_mut().insert(id, dr));
     Ok(())
 }
 
@@ -506,23 +509,28 @@ det.DragEnd:Connect(function() print("end2") end)
         let ray = |to: Vec3| cursor_ray(eye, to - eye);
         let view = crate::ltypes::look_at(eye, Vec3::new(0.0, 5.0, 0.0), Vec3::Y);
         let hit = Vec3::new(0.0, 5.6, 0.0);
-        motion(lua, &ray(hit), view, false).unwrap();
-        end(lua).unwrap();
+        motion(lua, player, &ray(hit), view, false).unwrap();
+        end(lua, player).unwrap();
         assert_eq!(start(lua, other, player, &ray(hit), view, hit, Vec3::Y, false).unwrap(), None);
         rt.step(1.0 / 60.0);
         assert_eq!(start(lua, part, player, &ray(hit), view, hit, Vec3::Y, false).unwrap(), Some(det));
         rt.step(1.0 / 60.0);
-        motion(lua, &ray(hit + Vec3::X), view, false).unwrap();
+        motion(lua, player, &ray(hit + Vec3::X), view, false).unwrap();
+        // Another player's moves and release leave this drag alone.
+        motion(lua, other, &ray(hit + Vec3::Z * 9.0), view, false).unwrap();
+        end(lua, other).unwrap();
+        assert_eq!(active(lua, player), Some(det));
+        assert_eq!(active(lua, other), None);
         rt.step(1.0 / 60.0);
         // A frame with no cursor move: no DragContinue.
         rt.step(1.0 / 60.0);
-        motion(lua, &ray(hit + Vec3::X * 2.0), view, false).unwrap();
+        motion(lua, player, &ray(hit + Vec3::X * 2.0), view, false).unwrap();
         rt.step(1.0 / 60.0);
-        end(lua).unwrap();
+        end(lua, player).unwrap();
         rt.step(1.0 / 60.0);
         // After the release nothing is being dragged.
-        motion(lua, &ray(hit), view, false).unwrap();
-        end(lua).unwrap();
+        motion(lua, player, &ray(hit), view, false).unwrap();
+        end(lua, player).unwrap();
         rt.step(1.0 / 60.0);
         let out: Vec<String> = rt
             .leave()

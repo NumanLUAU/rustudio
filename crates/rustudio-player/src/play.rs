@@ -42,6 +42,14 @@ use rustudio_render::scene::f32_of;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "play_network.rs"]
 pub(crate) mod network;
+
+/// Who an admitted player is, as the server verified it.
+#[derive(Clone, Debug)]
+pub struct PlayerIdentity {
+    pub user_id: i64,
+    pub name: String,
+    pub display_name: String,
+}
 #[path = "play_game.rs"]
 pub mod game;
 #[path = "play_drag.rs"]
@@ -1378,6 +1386,8 @@ pub struct PlaySession {
     /// Legacy server `GuiButton` clicks captured on a Guest during
     /// `finish_one_client` to forward via `ToHost::Action`.
     pub(crate) pending_guest_gui_buttons: Vec<(Ref, bool, Vec<f64>)>,
+    /// Set on a dedicated server (play_network_dedicated.rs).
+    dedicated: Option<Box<network::dedicated::Session>>,
 }
 
 /// `VehicleSeat.Throttle` / `Steer` for a ThrottleFloat / SteerFloat: the
@@ -1528,7 +1538,22 @@ impl PlaySession {
             player_moved: false,
             guest_audible_override: None,
             pending_guest_gui_buttons: Vec::new(),
+            dedicated: None,
         }
+    }
+
+    /// Whether client `id` has been kicked.
+    fn client_kicked(&self, id: u64) -> bool {
+        match self.client_ids.iter().position(|&c| c == id) {
+            Some(i) if i == self.active_client => self.game.kicked.is_some(),
+            Some(i) => self.client_slots.get(i).and_then(|s| s.as_ref()).is_some_and(|s| s.game.kicked.is_some()),
+            None => false,
+        }
+    }
+
+    /// The active client's admitted identity (dedicated servers).
+    fn admitted(&self) -> Option<&PlayerIdentity> {
+        self.dedicated.as_ref()?.identity(*self.client_ids.get(self.active_client)?)
     }
 
     /// Drops the worker-side `saved_doc`'s heavy `WeakDom` while keeping its
@@ -2912,7 +2937,7 @@ impl Game {
         rustudio_engine::runtime::domains::data::PLAY_UNIVERSE
             .store(universe, std::sync::atomic::Ordering::Relaxed);
         let local_data = rustudio_engine::runtime::domains::data::local_mode_for(universe);
-        if local_data && universe != 0 {
+        if local_data && universe != 0 && !rustudio_engine::runtime::domains::data::has_local_backend() {
             let reason = if rustudio_core::experience_security::studio_access_to_apis_allowed_for(universe) == Some(false) {
                 "Enable Studio Access to API Services is off in Experience Settings"
             } else {
@@ -2925,7 +2950,7 @@ impl Game {
                      (universe {universe}: {reason})"
                 ),
             );
-        } else if !local_data && universe != 0 {
+        } else if !local_data && universe != 0 && !rustudio_engine::runtime::domains::data::has_local_backend() {
             self.info("DataStores: live");
         }
         let play_doc = teleport.as_ref().map_or(&self.doc, |destination| &destination.doc);
@@ -3463,6 +3488,14 @@ impl Game {
                     break;
                 }
                 self.swap_client(idx);
+                // A dedicated server's player waits for its avatar.
+                if let Some(s) = self.play.as_mut() {
+                    if let (Some(d), Some(&id), true) = (s.dedicated.as_mut(), s.client_ids.get(idx), s.join_pending.is_some()) {
+                        if !d.ready(id) {
+                            continue;
+                        }
+                    }
+                }
                 let Some(core_scripts) = self.play.as_mut().and_then(|s| s.join_pending.take()) else {
                     continue;
                 };
@@ -3499,6 +3532,10 @@ impl Game {
                     .flat_map(|f| self.server_scripts(Some(f)))
                     .collect();
                 joining.push((idx, player, backpack, core_scripts));
+            }
+            if joining.is_empty() {
+                self.shown_front();
+                return;
             }
             // Pass 2: establish all joining Players and their containers in the
             // join snapshot across every client. Server PlayerAdded writes arrive
@@ -3706,7 +3743,8 @@ impl Game {
         }) else {
             return None;
         };
-        if (!multi_client && !(remote && client_count == 0)) || client_count >= 8 {
+        let cap = self.play.as_ref().and_then(|s| s.dedicated.as_ref()).map_or(8, |d| d.max_players);
+        if (!multi_client && !(remote && client_count == 0)) || client_count >= cap {
             return None;
         }
         self.server_front();
@@ -3728,8 +3766,12 @@ impl Game {
             let s = self.play.as_mut().expect("playing");
             let num = s.next_client_number.max(1);
             s.next_client_number = num + 1;
-            let name = format!("Player{num}");
-            (num, num as u64, name.clone(), -(num as i64), name)
+            let (name, user_id) = s
+                .dedicated
+                .as_mut()
+                .and_then(|d| d.bind(num as u64))
+                .unwrap_or_else(|| (format!("Player{num}"), -(num as i64)));
+            (num, num as u64, name.clone(), user_id, name)
         } else {
             let s = self.play.as_mut().expect("playing");
             s.next_client_number = 2;
@@ -3948,6 +3990,9 @@ impl Game {
             ),
             None => return false,
         };
+        // A player who leaves mid drag lets go first.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_peer_drag_end();
         // 1. Unload client plugins and stop departing client's audio.
         self.with_side(Side::Client, |rt, _, _| host.unload_plugins(rt));
         self.stop_active_client_sounds();
@@ -4695,7 +4740,7 @@ impl Game {
 
     fn player_display_name(&self) -> String {
         if let Some(s) = self.play.as_ref().filter(|s| s.multi_client) {
-            return s.client_label(s.active_client);
+            return s.admitted().map_or_else(|| s.client_label(s.active_client), |p| p.display_name.clone());
         }
         self.account.names().map_or_else(|| mech::PLAYER_NAME.to_string(), |n| n.1)
     }
@@ -4813,6 +4858,12 @@ impl Game {
         let account = self.account.user_id().filter(|_| !multi);
         let player = new_player(&self.doc, self.player_name(), self.player_display_name(), self.player_user_id(), account);
         let player = self.doc.dom.insert(players, player);
+        if self.play.as_ref().is_some_and(|s| s.admitted().is_some()) {
+            let id = self.player_user_id();
+            if let Some(inst) = self.doc.dom.get_by_ref_mut(player) {
+                inst.properties.insert(ustr("CharacterAppearanceId"), Variant::Int64(id));
+            }
+        }
         // (StarterGear first: a spawn's new Backpack comes last, REE
         // loopback/character_respawn "listed [StarterGear PlayerGui Backpack]")
         self.doc.dom.insert(player, InstanceBuilder::new("StarterGear"));
@@ -6298,7 +6349,14 @@ impl Game {
                     ));
                 }
                 if appearance {
-                    self.dress_character(m);
+                    match self.play.as_ref().filter(|s| s.dedicated.is_some()) {
+                        Some(_) => {
+                            if let Some(look) = self.player_look().cloned() {
+                                rustudio_engine::avatar::dress(&mut self.doc, m, &look);
+                            }
+                        }
+                        None => self.dress_character(m),
+                    }
                 }
                 // (a load without the appearance has no Body Colors and no
                 // OriginalPosition on the root's RootAttachment: both come
@@ -6316,8 +6374,7 @@ impl Game {
                 // The avatar's equipped emotes and spawn effect (Humanoid:PlayEmote,
                 // /e, emote wheel, and Studio 0.750 playSpawnEffect read them from here).
                 if let Some(look) = self
-                    .account
-                    .avatar()
+                    .player_look()
                     .filter(|l| appearance && (!l.emotes.is_empty() || l.spawn_effect.is_some()))
                     .cloned()
                 {
@@ -6364,7 +6421,7 @@ impl Game {
             let rules = rustudio_engine::game_avatar::rules(&self.doc);
             let client = self.account.shared_client();
             let mut packs = if rules.player_packs && appearance {
-                self.account.avatar().map(|l| l.animations.clone()).unwrap_or_default()
+                self.player_look().map(|l| l.animations.clone()).unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -7168,7 +7225,7 @@ impl Game {
         if let Some(r) = self.place_rig() {
             return (r, RigSource::Place);
         }
-        if let Some(a) = self.account.avatar() {
+        if let Some(a) = self.player_look() {
             return (
                 if a.r15 { RigType::R15 } else { RigType::R6 },
                 RigSource::Avatar,
@@ -7192,6 +7249,18 @@ impl Game {
     /// (REE server.luau Load, R.AppearanceWait; loopback/character_appearance_offline).
     fn offline_appearance(&self, player: Ref) -> bool {
         rustudio_core::assets::offline() && self.rig_choice().0 == RigType::R15 && self.takes_appearance(player)
+    }
+
+    /// The avatar of the player being handled: the admitted player's on a
+    /// dedicated server, else the signed-in account's.
+    fn player_look(&self) -> Option<&rustudio_engine::avatar::AvatarLook> {
+        match self.play.as_ref() {
+            Some(s) => match &s.dedicated {
+                Some(d) => d.look(*s.client_ids.get(s.active_client)?),
+                None => self.account.avatar(),
+            },
+            None => self.account.avatar(),
+        }
     }
 
     fn use_starter_humanoid(&mut self, m: Ref) {
@@ -7254,7 +7323,7 @@ impl Game {
         // colours, head and arms Bright yellow, torso Bright blue, legs Br.
         // yellowish green; REE server.luau R.AppearanceOf)
         let player = self.play.as_ref().map_or_else(Ref::none, |p| p.player);
-        if self.account.avatar().is_none() && player.is_some() && self.offline_appearance(player) {
+        if self.player_look().is_none() && player.is_some() && self.offline_appearance(player) {
             let (yellow, blue, green) = ([245, 205, 48], [13, 105, 172], [164, 189, 71]);
             let colors = rig::BodyColors { head: yellow, torso: blue, left_arm: yellow, right_arm: yellow, left_leg: green, right_leg: green };
             return (rig, colors, rig::Scales::default());
@@ -7262,7 +7331,7 @@ impl Game {
         // (a load without the appearance is all Medium stone grey: Studio,
         // LoadCharacterAppearance off, R6 and R15)
         let plain = !self.takes_appearance(player);
-        match self.account.avatar().filter(|_| !plain) {
+        match self.player_look().filter(|_| !plain) {
             Some(a) => (
                 rig,
                 a.colors,

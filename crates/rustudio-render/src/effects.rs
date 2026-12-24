@@ -3438,7 +3438,10 @@ impl Effects {
                 };
                 let r = &r;
                 match req {
-                    Req::Emit(n) => *emits.entry(*r).or_default() += n,
+                    Req::Emit(n) => {
+                        let e = emits.entry(*r).or_default();
+                        *e = e.saturating_add(*n);
+                    }
                     Req::FastForward(frames) => {
                         let e = fast_forwards.entry(*r).or_default();
                         *e = e.saturating_add(*frames).min(mech::FX_FAST_FORWARD_MAX_FRAMES);

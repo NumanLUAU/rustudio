@@ -502,7 +502,7 @@ side {
     actor_events: Vec<actor_scheduler::Event>,
     /// Reliable invocations belong to the side, not the receiving Lua VM.
     /// Keep already-mapped wire values until the first listener's VM is known.
-    remote_queue: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), VecDeque<Vec<Xfer>>>,
+    remote_queue: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), VecDeque<QueuedRemote>>,
     remote_drops: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), u64>,
     actor_messages: Vec<actor_vm::Message>,
     actor_stops: Vec<(Option<Ref>, Vec<Ref>, bool)>,
@@ -541,6 +541,9 @@ side {
     /// Solver subscriptions also work in Server Authority, where body
     /// writes from a guest must stay disabled.
     pub guest_touch_interest: Option<Vec<Ref>>,
+    /// A guest of a server it does not trust: scripts load as text only, and
+    /// there are no web requests or teleports.
+    pub untrusted_server: bool,
     /// Per-peer `UnreliableRemoteEvent` rate limiter (6000 events / 10 s).
     pub(crate) unreliable_rate: remote_xfer::UnreliableRateTracker,
     pub time: f64,
@@ -1565,6 +1568,33 @@ struct Conn {
 /// Maximum pre-connect invocations buffered per `(RemoteEvent, event)` before
 /// dropping invocations. Studio reports cumulative drops at powers of two.
 const REMOTE_QUEUE_LIMIT: usize = 256;
+/// Memory that one client's queued invocations may hold, and all clients'
+/// together. The count limit alone let a few large ones pin gigabytes.
+const REMOTE_QUEUE_PLAYER_BYTES: usize = 8 << 20;
+const REMOTE_QUEUE_TOTAL_BYTES: usize = 64 << 20;
+
+struct QueuedRemote {
+    bytes: usize,
+    /// The sending Player, on the server.
+    player: Option<Ref>,
+    args: Vec<Xfer>,
+}
+
+/// Whether `bytes` more from `player` stays within both byte limits.
+fn remote_queue_has_room<'a>(
+    queued: impl Iterator<Item = &'a QueuedRemote>,
+    player: Ref,
+    bytes: usize,
+) -> bool {
+    let (mut theirs, mut all) = (bytes, bytes);
+    for q in queued.filter(|q| q.player.is_some()) {
+        all += q.bytes;
+        if q.player == Some(player) {
+            theirs += q.bytes;
+        }
+    }
+    theirs <= REMOTE_QUEUE_PLAYER_BYTES && all <= REMOTE_QUEUE_TOTAL_BYTES
+}
 
 fn is_remote_event_signal(name: &str) -> bool {
     matches!(name, "OnClientEvent" | "OnServerEvent")
@@ -1625,7 +1655,7 @@ fn flush_remote_queue(lua: &Lua, key: (Ref, rbx_dom_weak::Ustr), id: u64, once: 
             pending
         }
     };
-    for args in pending {
+    for QueuedRemote { args, .. } in pending {
         let mut vals = Vec::with_capacity(args.len());
         import_event_args(lua, &mut vals, &args, &Some);
         world(lua)?.events.push((key.0, key.1, vals, id, 0));
@@ -2490,6 +2520,7 @@ impl World {
             play_peer: None,
             guest_writes: None,
             guest_touch_interest: None,
+            untrusted_server: false,
             unreliable_rate: remote_xfer::UnreliableRateTracker::default(),
             time: 0.0,
             is_studio: true,
@@ -11595,6 +11626,11 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
                     w.remote_drops.remove(&key);
                 }
             }
+            // A leaving player's queued invocations go with them.
+            for queue in w.remote_queue.values_mut() {
+                queue.retain(|q| q.player.is_none_or(|p| p != r && !order.iter().any(|x| x.0 == p)));
+            }
+            w.remote_queue.retain(|_, queue| !queue.is_empty());
         }
     }
     if let Ok(mut c) = cache(lua) {
@@ -18276,7 +18312,10 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             w.once_fired.retain(|(r, _), _| !gone.contains(r));
         }
         c.callbacks.retain(|(r, _), _| !gone.contains(r));
-        w.remote_queue.retain(|(r, _), _| !gone.contains(r));
+        w.remote_queue.retain(|(r, _), queue| {
+            queue.retain(|q| q.player.is_none_or(|p| !gone.contains(&p)));
+            !gone.contains(r) && !queue.is_empty()
+        });
         w.remote_drops.retain(|(r, _), _| !gone.contains(r));
         drop(c);
         drop(w);
@@ -20071,10 +20110,15 @@ fn native_drain(lua: &Lua) {
     }
 }
 
+/// Refuses bytecode in a Source that came from an untrusted server.
+pub(crate) fn text_if<'a>(chunk: mlua::chunk::Chunk<'a>, untrusted: bool) -> mlua::chunk::Chunk<'a> {
+    if untrusted { chunk.set_mode(mlua::chunk::ChunkMode::Text) } else { chunk }
+}
+
 /// Compiles a script's Source with `script` bound in its own environment,
 /// in Luau VM `vm` (`globals_parity::actor_vm`; None: the main one).
 fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Function> {
-    let (source, name, core) = {
+    let (source, name, core, untrusted) = {
         let mut w = world(lua)?;
         let src = match w.queued_sources.remove(&r) {
             Some(s) => s,
@@ -20085,7 +20129,7 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
         };
         // A name with a NUL in it (an Place B script) can't be a chunk
         // name; Studio runs the script all the same.
-        (src, w.full_name(r).replace('\0', ""), w.core_scripts.modules.get(&r).cloned())
+        (src, w.full_name(r).replace('\0', ""), w.core_scripts.modules.get(&r).cloned(), w.untrusted_server)
     };
     let memory_category=domains::assets_cloud::scene::begin(lua,r)?;
     let result=(|| {
@@ -20162,7 +20206,7 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
             .set_name(chunk_label)
             .set_environment(env)
             .into_function(),
-        None => match lua.load(&source)
+        None => match text_if(lua.load(&source), untrusted)
             .set_name(chunk_label.clone())
             .set_environment(env.clone())
             .into_function()
@@ -20214,6 +20258,7 @@ pub(crate) fn load_module_for_debug(lua: &Lua, args: Variadic<Value>) -> mlua::R
     let Some(r) = opt_inst(&args[0]) else {
         return Err(rt_err("Attempted to call loadmodule with invalid argument(s)."));
     };
+    let untrusted = world(lua)?.untrusted_server;
     let (is_mod, source, name) = {
         let w = world(lua)?;
         let Some(i) = w.d().dom.get_by_ref(r) else {
@@ -20235,8 +20280,7 @@ pub(crate) fn load_module_for_debug(lua: &Lua, args: Variadic<Value>) -> mlua::R
     let env = crate::globals_parity::new_env_in(lua, Some(inst_value(lua, r)?), None)?;
     domains::script_env(lua, r, &env)?;
     let chunk_label = place_chunk_name(&name);
-    let loaded = match lua
-        .load(&source)
+    let loaded = match text_if(lua.load(&source), untrusted)
         .set_name(chunk_label.clone())
         .set_environment(env.clone())
         .into_function()
@@ -20486,7 +20530,10 @@ impl Runtime {
             let unreliable = !listening && class.is_some_and(|c| c == "UnreliableRemoteEvent");
             let reliable = class.is_some_and(|c| c == "RemoteEvent") && (!listening || w.remote_queue.contains_key(&key));
             if unreliable || reliable {
-                let queued = reliable && w.remote_queue.get(&key).is_none_or(|q| q.len() < REMOTE_QUEUE_LIMIT);
+                let bytes: usize = args.iter().map(remote_xfer::memory_bytes).sum();
+                let queued = reliable
+                    && w.remote_queue.get(&key).is_none_or(|q| q.len() < REMOTE_QUEUE_LIMIT)
+                    && player.is_none_or(|p| remote_queue_has_room(w.remote_queue.values().flatten(), p, bytes));
                 if queued {
                     // Map now, while the sending peer's instance map is current.
                     // The Player argument is already a receiving-side reference.
@@ -20496,7 +20543,7 @@ impl Runtime {
                         value.remap_refs(&map);
                         values.push(value);
                     }
-                    w.remote_queue.entry(key).or_default().push_back(values);
+                    w.remote_queue.entry(key).or_default().push_back(QueuedRemote { bytes, player, args: values });
                 } else {
                     let dropped = w.remote_drops.entry(key).or_default();
                     *dropped = dropped.saturating_add(1);
@@ -26255,6 +26302,37 @@ mod weld_offset_tests {
     }
 
     #[test]
+    fn an_untrusted_servers_bytecode_and_web_requests_are_refused() {
+        let bytecode = mlua::chunk::Compiler::new().compile("print('ran bytecode')").unwrap();
+        for untrusted in [false, true] {
+            let mut doc = Document::new_place();
+            doc.ensure_services();
+            let sss = doc.find_child(doc.dom.root_ref(), "ServerScriptService").unwrap();
+            // (bytecode of a short print is all ASCII-range bytes, so it survives a String)
+            let script = doc.dom.insert(sss, InstanceBuilder::new("Script"));
+            let source = String::from_utf8(bytecode.clone()).expect("ascii bytecode");
+            doc.set_prop_live(script, rbx_dom_weak::ustr("Source"), Variant::String(source));
+            let rt = Runtime::new().unwrap();
+            let mut world = World::new(doc, RunMode::Run);
+            world.untrusted_server = untrusted;
+            rt.enter(world);
+            rt.bind_globals().unwrap();
+            rt.run_script(script);
+            rt.lua
+                .load("local ok, e = pcall(function() return game:GetService('HttpService'):GetAsync('http://127.0.0.1:1') end) print('HTTP', tostring(e))")
+                .exec()
+                .ok();
+            rt.dispatch();
+            let out = rt.leave().output;
+            let ran = out.iter().any(|(_, s)| s.starts_with("ran bytecode"));
+            assert_eq!(ran, !untrusted, "{out:?}");
+            if untrusted {
+                assert!(out.iter().any(|(_, s)| s.contains("only be executed by game server")), "{out:?}");
+            }
+        }
+    }
+
+    #[test]
     fn require_module_error_prints_stack_trace() {
         let out = run(
             |d| {
@@ -27824,5 +27902,25 @@ mod error_and_keycode_tests {
             1,
             "cross-Actor Size event dropped"
         );
+    }
+}
+
+#[cfg(test)]
+mod remote_queue_limit_tests {
+    use super::*;
+
+    #[test]
+    fn one_client_cannot_pin_unbounded_memory() {
+        let (a, b) = (Ref::new(), Ref::new());
+        let held = |player, bytes| QueuedRemote { bytes, player: Some(player), args: Vec::new() };
+        let mut queue = vec![held(a, REMOTE_QUEUE_PLAYER_BYTES - 10)];
+        assert!(remote_queue_has_room(queue.iter(), a, 10));
+        assert!(!remote_queue_has_room(queue.iter(), a, 11));
+        assert!(remote_queue_has_room(queue.iter(), b, 11), "another player has their own share");
+        queue.extend((0..8).map(|_| held(Ref::new(), REMOTE_QUEUE_PLAYER_BYTES)));
+        assert!(!remote_queue_has_room(queue.iter(), b, 1 << 20), "all clients together are bounded");
+        // Nils are tiny on the wire and not in memory.
+        let nils = Xfer::Array(vec![Xfer::Nil; 1000].into_boxed_slice());
+        assert!(remote_xfer::memory_bytes(&nils) >= 1000 * std::mem::size_of::<Xfer>());
     }
 }

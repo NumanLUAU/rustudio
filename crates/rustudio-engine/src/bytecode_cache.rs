@@ -210,7 +210,8 @@ pub fn get(source: &str) -> Option<Arc<Vec<u8>>> {
     if let Some(b) = memory().lock().ok()?.map.get(&key) {
         return Some(b.clone());
     }
-    let disk = !cfg!(target_arch = "wasm32") && source.len() >= MIN_DISK;
+    // An exported game leaves no compiled scripts on disk.
+    let disk = !cfg!(target_arch = "wasm32") && source.len() >= MIN_DISK && !rustudio_core::embedded::active();
     let file = disk.then(|| {
         let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
         dir().join(format!("{hex}.luauc"))

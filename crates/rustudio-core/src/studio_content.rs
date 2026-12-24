@@ -105,20 +105,21 @@ pub fn is_installing() -> bool {
     }
 }
 
-/// On a normal launch with no Studio content anywhere, download it in the
-/// background and report to Output.
+/// Brings a copy rustudio downloaded earlier up to date. A first download
+/// happens only on request (`--install-studio-content`).
 #[cfg(target_arch = "wasm32")]
 pub fn spawn_background_install_if_missing() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 static BG_INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 #[cfg(not(target_arch = "wasm32"))]
-static BG_INSTALL_LAST_ATTEMPT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-#[cfg(not(target_arch = "wasm32"))]
 const BG_INSTALL_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_background_install_if_missing() {
+    if crate::embedded::active() {
+        return;
+    }
     fetch_classic_oof_once();
     if std::env::var_os("RUSTUDIO_NO_STUDIO_FETCH").is_some() {
         return;
@@ -184,36 +185,6 @@ pub fn spawn_background_install_if_missing() {
             BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
         }
         return;
-    }
-    if BG_INSTALL_IN_FLIGHT.load(Ordering::Acquire) {
-        return;
-    }
-    if let Ok(mut last) = BG_INSTALL_LAST_ATTEMPT.lock() {
-        if last.is_some_and(|t| t.elapsed() < BG_INSTALL_RETRY_COOLDOWN) {
-            return;
-        }
-        if BG_INSTALL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        *last = Some(std::time::Instant::now());
-    } else if BG_INSTALL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let spawned = std::thread::Builder::new().name("studio-content".into()).spawn(|| {
-        post(false, "No Roblox Studio install found: downloading Studio's built-in content (default character, player scripts, fonts, textures, sounds; about 60 MB) from Roblox's CDN…".into());
-        match install(&|_| {}) {
-            Ok(v) => post(false, format!(
-                "Studio content {v} installed in {}. Play now uses Roblox's default character, player scripts, and Studio fonts.",
-                install_dir().display()
-            )),
-            Err(e) => post(true, format!(
-                "Couldn't download Studio's built-in content: {e}. Will retry automatically on resume or Play, or run `rustudio --install-studio-content`."
-            )),
-        }
-        BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
-    });
-    if spawned.is_err() {
-        BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
     }
 }
 
@@ -461,6 +432,10 @@ fn package_marker_path(stage: &Path, pkg: &str) -> PathBuf {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
+    // An offline exported game asks Roblox for nothing, client flags included.
+    if crate::embedded::active() && crate::assets::offline() {
+        return Err(format!("{url}: this game is offline"));
+    }
     let mut last_err = String::new();
     for attempt in 0..3u32 {
         if attempt > 0 {

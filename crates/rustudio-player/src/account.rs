@@ -43,6 +43,8 @@ pub enum SessionState {
 
 pub struct Account {
     pub open: bool,
+    /// The local player's name when nobody is signed in (single-player export).
+    pub offline_name: Option<String>,
     profile: Option<Profile>,
     config: Option<AccountConfig>,
     client: Arc<Mutex<Option<Client>>>,
@@ -100,6 +102,7 @@ impl Account {
         let (tx, rx) = channel();
         Account {
             open: false,
+            offline_name: None,
             profile: None,
             config: None,
             client: Arc::new(Mutex::new(None)),
@@ -297,7 +300,7 @@ impl Account {
 
     pub fn names(&self) -> Option<(String, String)> {
         if !self.signed_in() {
-            return None;
+            return self.offline_name.clone().map(|n| (n.clone(), n));
         }
         self.profile.as_ref().map(|p| {
             let disp = if p.display_name.is_empty() { p.name.clone() } else { p.display_name.clone() };

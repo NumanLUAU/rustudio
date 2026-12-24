@@ -857,8 +857,12 @@ pub fn look_from_info(
         }
         let bytes = {
             let mut guard = client.lock().map_err(|_| "account busy".to_string())?;
-            let c = guard.as_mut().ok_or("signed out")?;
-            match c.download_asset(a.id, None) {
+            // With no session (a game server) only public delivery is asked.
+            let got = match guard.as_mut() {
+                Some(c) => c.download_asset(a.id, None),
+                None => rustudio_account::public_asset(a.id),
+            };
+            match got {
                 Ok(b) => b,
                 Err(e) => {
                     log(format!(
@@ -1657,6 +1661,9 @@ fn meshpart_head(client: &SharedClient, id: u64) -> Option<Vec<u8>> {
         if !b.is_empty() {
             return Some(b);
         }
+    }
+    if client.lock().ok().is_some_and(|c| c.is_none()) {
+        return asset_in_format(id, "avatar_meshpart_head");
     }
     let fetched = (|| {
         let guard = client.lock().ok()?;

@@ -1100,16 +1100,16 @@ impl Game {
                 // (with other clients the leave fires CharacterRemoving:
                 // `finalize_kicked_multi_clients`)
                 let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
-                let multi = self.play.as_ref().is_some_and(|s| s.client_count > 1);
-                if let Some(m) = model.filter(|_| !multi) {
+                // (a dedicated server's leave is its removal, after this tick)
+                let later = self.play.as_ref().is_some_and(|s| s.client_count > 1 || s.dedicated.is_some());
+                if let Some(m) = model.filter(|_| !later) {
                     self.fire_character_removing(m);
                 }
                 let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
                 if let Some(ps) = players {
                     // (with other clients, the server's comes at the leave:
                     // `finalize_kicked_multi_clients`)
-                    let multi = self.play.as_ref().is_some_and(|s| s.client_count > 1);
-                    if !multi {
+                    if !later {
                         self.with_side(Side::Server, |rt, _, _| {
                             let reason = rt
                                 .lua

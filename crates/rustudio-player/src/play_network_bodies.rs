@@ -359,9 +359,24 @@ struct HeldBody {
     members: Vec<(Ref, Ref)>,
     meshes: Vec<(Ref, MeshProof)>,
     last: Sample,
+    accepted: std::time::Instant,
+    /// Studs the body may still travel. It refills with time, so many samples
+    /// in one packet cannot each take a full step.
+    credit: f32,
 }
 
 impl HeldBody {
+    /// The travel left after moving to `next`, or None when a client cannot
+    /// have moved the body that far.
+    fn reachable(&self, next: &Sample) -> Option<f32> {
+        use super::strict::{MAX_BODY_SPEED, MAX_BODY_STEP};
+        let time = self.accepted.elapsed().as_secs_f32().min(1.0);
+        let speed = self.last.linear.length().clamp(500.0, MAX_BODY_SPEED);
+        let credit = (self.credit + speed * time).min(MAX_BODY_STEP + speed);
+        let step = (next.pose.pos - self.last.pose.pos).length();
+        (next.linear.length() <= MAX_BODY_SPEED && step <= credit).then_some(credit - step)
+    }
+
     fn all_parts(&self) -> impl Iterator<Item = (Ref, Ref)> + '_ {
         std::iter::once((self.part, self.id)).chain(self.members.iter().copied())
     }
@@ -397,6 +412,8 @@ pub(super) struct Host {
     epoch: u64,
     held: HashMap<Ref, Held>,
     members: HashSet<Ref>,
+    /// A dedicated server: how far a body moved is checked.
+    pub(super) strict: bool,
 }
 
 impl Default for Host {
@@ -406,6 +423,7 @@ impl Default for Host {
             epoch: 0,
             held: HashMap::new(),
             members: HashSet::new(),
+            strict: false,
         }
     }
 }
@@ -519,6 +537,8 @@ impl Host {
                             members: other_members,
                             meshes: other_meshes,
                             last: other_sample,
+                            accepted: std::time::Instant::now(),
+                            credit: super::strict::MAX_BODY_STEP,
                         });
                     }
                     // Verify every joint endpoint is either directly anchored or
@@ -546,6 +566,8 @@ impl Host {
                     members: primary_members,
                     meshes,
                     last: sample,
+                    accepted: std::time::Instant::now(),
+                    credit: super::strict::MAX_BODY_STEP,
                 };
                 if let Some(old) = self.held.get_mut(&part) {
                     let body_unchanged = |old_b: &HeldBody, new_b: &HeldBody, declined: bool| {
@@ -759,17 +781,40 @@ impl Host {
             {
                 continue;
             }
+            // A refused sample ends the grant: the server keeps its own state
+            // and the next publication starts again from it.
+            let primary = held.primary.reachable(&sample);
+            let extra: Vec<Option<f32>> = state
+                .extra_samples
+                .iter()
+                .zip(&held.extra_bodies)
+                .map(|(es, eb)| eb.reachable(&es.sample))
+                .collect();
+            if self.strict && (primary.is_none() || extra.iter().any(Option::is_none)) {
+                for r in held.extra_server_parts() {
+                    self.members.remove(&r);
+                }
+                for b in held.all_bodies() {
+                    s.physics.release_remote(b.part, self.player);
+                }
+                self.held.remove(&part);
+                continue;
+            }
             s.physics
                 .apply_remote_pose(part, &sample.pose.orthonormalized());
             s.physics.set_velocity(part, sample.linear);
             s.physics.set_spin(part, sample.angular, false);
             held.primary.last = sample;
-            for (es, eb) in state.extra_samples.iter().zip(held.extra_bodies.iter_mut()) {
+            held.primary.accepted = std::time::Instant::now();
+            held.primary.credit = primary.unwrap_or(0.0);
+            for ((es, eb), left) in state.extra_samples.iter().zip(held.extra_bodies.iter_mut()).zip(extra) {
+                eb.credit = left.unwrap_or(0.0);
                 s.physics
                     .apply_remote_pose(eb.part, &es.sample.pose.orthonormalized());
                 s.physics.set_velocity(eb.part, es.sample.linear);
                 s.physics.set_spin(eb.part, es.sample.angular, false);
                 eb.last = es.sample;
+                eb.accepted = std::time::Instant::now();
             }
         }
         Ok(())
@@ -1170,6 +1215,32 @@ impl Guest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_samples_in_one_packet_share_one_travel_budget() {
+        let at = |x: f32| Sample {
+            pose: Xform { pos: Vec3::new(x, 0.0, 0.0), rot: glam::Mat3::IDENTITY },
+            linear: Vec3::ZERO,
+            angular: Vec3::ZERO,
+        };
+        let mut body = HeldBody {
+            part: Ref::new(),
+            id: Ref::new(),
+            members: Vec::new(),
+            meshes: Vec::new(),
+            last: at(0.0),
+            accepted: std::time::Instant::now(),
+            credit: super::super::strict::MAX_BODY_STEP,
+        };
+        let mut x = 0.0;
+        for _ in 0..1000 {
+            let Some(left) = body.reachable(&at(x + 90.0)) else { break };
+            x += 90.0;
+            body.last = at(x);
+            body.credit = left;
+        }
+        assert!(x <= 700.0, "moved {x} in no time");
+    }
 
     #[test]
     fn network_ownership_fixed_rope_needs_both_attachments_and_a_fixed_support() {

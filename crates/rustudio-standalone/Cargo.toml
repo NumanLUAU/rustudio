@@ -1,0 +1,24 @@
+[package]
+name = "rustudio-standalone"
+description = "Standalone game export: package format, sign-in checks, asset collection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustudio-core = { path = "../rustudio-core" }
+rustudio-account = { path = "../rustudio-account" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aes-gcm = "0.10"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+zstd = "0.13"
+ureq = { version = "3", features = ["json"] }
+rcgen = "0.13"
+rbx_dom_weak = "4"
+rbx_binary = "3"
+editpe = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }

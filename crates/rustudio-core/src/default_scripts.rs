@@ -83,6 +83,10 @@ pub fn studio_dirs() -> Vec<PathBuf> {
             candidates.push(p);
         }
     };
+    // A folder the person pointed rustudio at.
+    if let Some(d) = crate::studio_locate::chosen() {
+        push(d);
+    }
     // Vinegar's Studio (kept current by Vinegar): newest version folders first.
     if let Some(home) = std::env::var_os("HOME") {
         let versions = PathBuf::from(home).join(".var/app/org.vinegarhq.Vinegar/data/vinegar/versions");
@@ -106,8 +110,8 @@ pub fn studio_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    // Roblox Studio installed on this Mac (RobloxStudio.app).
-    if let Some(d) = crate::paths::installed_studio() {
+    // Roblox Studio installed on this computer.
+    for d in crate::studio_locate::installs() {
         push(d);
     }
     // Studio's content downloaded by rustudio itself (studio_content.rs).

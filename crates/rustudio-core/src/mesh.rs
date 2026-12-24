@@ -199,9 +199,20 @@ fn decompress_if_wrapped(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     Ok(None)
 }
 
+/// Compression layers and nested assets a mesh may be wrapped in. Without a
+/// bound, a gzip stream that unpacks to itself overflowed the stack.
+const MAX_WRAPS: u8 = 4;
+
 fn parse_impl(bytes: &[u8], lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
+    parse_wrapped(bytes, lods, 0)
+}
+
+fn parse_wrapped(bytes: &[u8], lods: Option<&mut LodRequest>, depth: u8) -> Result<MeshData, String> {
+    if depth > MAX_WRAPS {
+        return Err("mesh is wrapped too many times".into());
+    }
     if let Some(decoded) = decompress_if_wrapped(bytes)? {
-        return parse_impl(&decoded, lods);
+        return parse_wrapped(&decoded, lods, depth + 1);
     }
     if bytes.starts_with(b"<roblox!") || bytes.starts_with(b"<roblox") {
         let dom = if bytes.starts_with(b"<roblox!") {
@@ -233,7 +244,7 @@ fn parse_impl(bytes: &[u8], lods: Option<&mut LodRequest>) -> Result<MeshData, S
                         }
                         continue;
                     }
-                    match parse_impl(blob, None) {
+                    match parse_wrapped(blob, None, depth + 1) {
                         Ok(m) if !m.positions.is_empty() => return Ok(m),
                         Ok(_) => last_err = Some("PartOperationAsset: empty mesh".into()),
                         Err(e) => last_err = Some(e),
@@ -4429,4 +4440,21 @@ pub struct MeshAsset {
     /// CharacterMesh: Studio 0.747 hangs the Boy torso's crotch below the
     /// Torso box, its top flush with the box top).
     pub origin: bool,
+}
+
+#[cfg(test)]
+mod wrap_depth_tests {
+    use std::io::Write;
+
+    #[test]
+    fn a_mesh_wrapped_over_and_over_is_refused() {
+        let mut bytes = b"not a mesh".to_vec();
+        for _ in 0..50 {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(&bytes).unwrap();
+            bytes = gz.finish().unwrap();
+        }
+        let error = super::parse(&bytes).err().unwrap();
+        assert!(error.contains("wrapped too many times"), "{error}");
+    }
 }

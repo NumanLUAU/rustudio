@@ -433,7 +433,7 @@ mod tests {
         let mut guest = Game::new(None);
         let packet: Update = decode(&encode(&snapshot).unwrap()).unwrap();
         let (title, player) = packet.welcome.unwrap();
-        Guest::join(&mut guest, wire::bootstrap(title, packet.changes).unwrap(), player, None, None).unwrap();
+        Guest::join(&mut guest, wire::bootstrap(title, packet.changes).unwrap(), player, None, None, false).unwrap();
         guest
             .with_side(Side::Client, |rt, _, map| import(rt, map, packet.schemas))
             .unwrap();

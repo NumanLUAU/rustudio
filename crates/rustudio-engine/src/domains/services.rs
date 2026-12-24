@@ -2187,6 +2187,15 @@ impl mlua::UserData for LSecret {
     }
 }
 
+/// The client of an unknown server makes no web requests, whatever
+/// HttpEnabled that server replicated.
+fn web_allowed(lua: &Lua) -> mlua::Result<()> {
+    if world(lua)?.untrusted_server {
+        return Err(rt_err("Http requests can only be executed by game server"));
+    }
+    Ok(())
+}
+
 fn http_enabled_check(lua: &Lua, hs: Ref) -> mlua::Result<()> {
     let on = matches!(world(lua)?.d().prop(hs, "HttpEnabled"), Some(Variant::Bool(true)));
     // Plugins reach the web with HttpEnabled off (measured in Studio: a local
@@ -2223,6 +2232,7 @@ fn http_start(lua: &Lua, a: (LInst, String, Value, Option<Table>, Option<mlua::L
 }
 
 fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String, Value, Option<Table>, Option<mlua::LuaString>)) -> mlua::Result<u64> {
+    web_allowed(lua)?;
     // Checked in this order, before HttpEnabled (the real signed-in Studio
     // 0.746 with HttpEnabled off still gives these).
     let url = match url {
@@ -2400,6 +2410,7 @@ fn place_id(lua: &Lua) -> mlua::Result<i64> {
 /// services_stream.rs's header.
 fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     use super::Decision;
+    web_allowed(lua)?;
     let kind = stream::Kind::from_value(enum_arg(args, 1, "WebStreamClientType")?);
     let opts = match arg(args, 2) {
         Value::Table(t) => t,

@@ -164,8 +164,8 @@ pub fn evaluate(lua: &Lua, this: Ref) -> mlua::Result<bool> {
     let env = crate::globals_parity::new_env_in(lua, Some(inst_value(lua, gen_ref)?), None)?;
     crate::runtime::domains::script_env(lua, gen_ref, &env)?;
     let chunk_label = format!("={chunk_name}");
-    let loaded = match lua
-        .load(&source)
+    let untrusted = world(lua)?.untrusted_server;
+    let loaded = match crate::runtime::text_if(lua.load(&source), untrusted)
         .set_name(chunk_label.clone())
         .set_environment(env.clone())
         .into_function()

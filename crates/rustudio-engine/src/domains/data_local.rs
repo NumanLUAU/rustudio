@@ -1,6 +1,6 @@
 //! Local offline DataStores with lazy JSON disk persistence and full
 //! v2 API parity (AllScopes, version history, listing, ordered min/max).
-pub const SOURCE: &str = r###"local local_mode, create, set_props, io_load, io_save, encode, decode = ...
+pub const SOURCE: &str = r###"local local_mode, create, set_props, io_load, io_save, encode, decode, backend = ...
 local M = __rs_lua_methods
 ---------------------------------------------------------- DataStoreService
 -- Explicit local/offline mode; never used as a successful live cloud backend.
@@ -16,7 +16,19 @@ local function copy(v, depth)
     return t
 end
 
+-- With a shared backend each call works on its own copy of the records it
+-- touches (the Transactions section below), one per coroutine.
+local txns = setmetatable({}, { __mode = "k" })
+local function running()
+    return coroutine.running() or "main"
+end
+local function current_txn()
+    return backend and txns[running()]
+end
+
 local function ensure_db()
+    local tx = current_txn()
+    if tx then return tx.db end
     if db_loaded then return db end
     db_loaded = true
     if io_load and decode then
@@ -222,6 +234,11 @@ M.GetUserIds = function(self, ...)
 end
 
 local function notify(self, key, value)
+    local tx = current_txn()
+    if tx then
+        table.insert(tx.notes, { self, key, copy(value) })
+        return
+    end
     local event = self.events and self.events[tostring(key)]
     if event then event:Fire(copy(value)) end
 end
@@ -564,6 +581,146 @@ function DataStore:GetSortedAsync(ascending, page_size_arg, min_value, max_value
     return __rs_pages_list("DataStorePages", pages)
 end
 
+---------------------------------------------------------- Transactions
+-- A call reads the records it needs with their revisions, runs the method
+-- above on them, and writes back only if no revision has moved. Otherwise it
+-- runs again, so UpdateAsync's callback can be called more than once, as on
+-- Roblox.
+local MAX_VERSIONS = 25 -- per key in the shared database, oldest dropped
+local READS = {
+    GetAsync = true, OnUpdate = true, BatchGetAsync = true, GetSortedAsync = true,
+    ListKeysAsync = true, ListVersionsAsync = true, GetVersionAsync = true, GetVersionAtTimeAsync = true,
+}
+local LISTINGS = { ListKeysAsync = true, GetSortedAsync = true, BatchGetAsync = true }
+
+local function track(tx, bucket, key, revision, value, current)
+    table.insert(tx.tracked, {
+        bucket = bucket,
+        key = key,
+        revision = revision,
+        base = value ~= nil and encode(value) or nil,
+        current = current,
+    })
+end
+
+local function load_meta(tx, store_key)
+    local text = backend.get("stores", store_key)
+    local meta = text and decode(text) or nil
+    if meta then
+        tx.db.standard[store_key] = { name = meta.name, created = meta.created, updated = meta.updated, keys = {} }
+    end
+    -- No revision: keys of one store must not conflict with each other.
+    track(tx, "stores", store_key, nil, meta, function()
+        local s = tx.db.standard[store_key]
+        return s and { name = s.name, created = s.created, updated = s.updated }
+    end)
+end
+
+local function load_standard(tx, st, mname, key)
+    load_meta(tx, st.store_key)
+    local bucket = "std:" .. st.store_key
+    local s = tx.db.standard[st.store_key]
+    if LISTINGS[mname] then
+        if s then
+            for _, row in ipairs(backend.list(bucket)) do
+                local entry = decode(row.value)
+                entry.versions = entry.versions or {}
+                s.keys[row.key] = entry
+            end
+        end
+        return
+    end
+    if key == nil then return end
+    local full_key = make_full_key(st, key)
+    local text, revision = backend.get(bucket, full_key)
+    local entry = text and decode(text) or nil
+    local base = entry and encode(entry) or nil
+    if entry and s then
+        entry.versions = entry.versions or {}
+        s.keys[full_key] = entry
+    end
+    table.insert(tx.tracked, {
+        bucket = bucket,
+        key = full_key,
+        revision = revision or 0,
+        base = base,
+        history = true,
+        current = function()
+            local now = tx.db.standard[st.store_key]
+            return now and now.keys[full_key]
+        end,
+    })
+end
+
+local function load_ordered(tx, st, mname, key)
+    local bucket = "ord:" .. #st.store_key .. ":" .. st.store_key .. st.scope
+    local rows = {}
+    tx.db.ordered[st.store_key] = { [st.scope] = rows }
+    if LISTINGS[mname] then
+        for _, row in ipairs(backend.list(bucket)) do
+            rows[row.key] = decode(row.value).v
+        end
+        return
+    end
+    local k = tostring(key)
+    local text, revision = backend.get(bucket, k)
+    local record = text and decode(text) or nil
+    if record then rows[k] = record.v end
+    track(tx, bucket, k, revision or 0, record, function()
+        return rows[k] ~= nil and { v = rows[k] } or nil
+    end)
+end
+
+local function trim_history(entry)
+    local drop = #(entry.versions or {}) - MAX_VERSIONS
+    if drop <= 0 then return end
+    entry.versions = table.move(entry.versions, drop + 1, #entry.versions, 1, {})
+    if entry.current then
+        entry.current -= drop
+        if entry.current < 1 then entry.current = nil end
+    end
+end
+
+local function commit(tx)
+    local writes = {}
+    for _, t in ipairs(tx.tracked) do
+        local value = t.current()
+        if value ~= nil and t.history then trim_history(value) end
+        local text = value ~= nil and encode(value) or nil
+        if text ~= t.base then
+            table.insert(writes, { bucket = t.bucket, key = t.key, value = text, revision = t.revision })
+        end
+    end
+    return #writes == 0 or backend.commit(writes)
+end
+
+local function transact(mname, impl, st, ...)
+    local co = running()
+    local outer = txns[co]
+    local args = table.pack(...)
+    for _ = 1, 500 do
+        local tx = { db = { version_n = 0, standard = {}, ordered = {} }, tracked = {}, notes = {} }
+        txns[co] = tx
+        local out = table.pack(pcall(function()
+            if st.ordered then
+                load_ordered(tx, st, mname, args[1])
+            else
+                load_standard(tx, st, mname, args[1])
+            end
+            if not READS[mname] then tx.db.version_n = backend.sequence() end
+            local results = table.pack(impl(st, table.unpack(args, 1, args.n)))
+            return READS[mname] or commit(tx), results
+        end))
+        txns[co] = outer
+        if not out[1] then error(out[2], 0) end
+        if out[2] then
+            for _, note in ipairs(tx.notes) do notify(note[1], note[2], note[3]) end
+            return table.unpack(out[3], 1, out[3].n)
+        end
+    end
+    error("502: too many concurrent writes to this key", 0)
+end
+
 for _, mname in {
     "GetAsync", "SetAsync", "OnUpdate", "BatchGetAsync", "UpdateAsync",
     "IncrementAsync", "RemoveAsync", "GetSortedAsync",
@@ -573,7 +730,10 @@ for _, mname in {
     local impl = DataStore[mname]
     M[mname] = function(self, ...)
         local st = stores[self]
-        if st then return impl(st, ...) end
+        if st then
+            if backend then return transact(mname, impl, st, ...) end
+            return impl(st, ...)
+        end
         if prior then return prior(self, ...) end
         error("Unsupported " .. mname .. " receiver", 0)
     end
@@ -618,7 +778,7 @@ local function get_store(self, name, scope, ordered, options, is_global)
         scope = "global"
     end
     check_server()
-    if not warned_store then
+    if not warned_store and not backend then
         warned_store = true
         if io_save then
             warn("DataStores in rustudio are persisted locally for offline testing")
@@ -672,6 +832,10 @@ function M.ListDataStoresAsync(self, prefix, n, cursor)
     if limit == 0 then limit = 50 end
     cursor = cursor or ""
     local d = ensure_db()
+    if backend then
+        d = { standard = {} }
+        for _, row in ipairs(backend.list("stores")) do d.standard[row.key] = decode(row.value) end
+    end
     local matched = {}
     for skey, s in pairs(d.standard) do
         if skey ~= "__global" and skey ~= "" then

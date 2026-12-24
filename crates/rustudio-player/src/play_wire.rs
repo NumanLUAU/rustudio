@@ -415,12 +415,22 @@ pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-pub(super) fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, String> {
+pub(super) fn decode<T: serde::de::DeserializeOwned + Send>(data: &[u8]) -> Result<T, String> {
     decode_within(data, MAX_FRAME_BYTES)
 }
 
+/// Bytes a frame expands to when decoded.
+pub(super) fn decoded_len(data: &[u8]) -> usize {
+    match data.split_first() {
+        Some((&COMPRESSED, z)) => {
+            zstd::zstd_safe::get_frame_content_size(z).ok().flatten().map_or(data.len(), |n| n as usize)
+        }
+        _ => data.len(),
+    }
+}
+
 /// Decodes a frame that may expand to at most `limit` bytes.
-pub(super) fn decode_within<T: serde::de::DeserializeOwned>(data: &[u8], limit: usize) -> Result<T, String> {
+pub(super) fn decode_within<T: serde::de::DeserializeOwned + Send>(data: &[u8], limit: usize) -> Result<T, String> {
     let plain;
     let data = match data.split_first() {
         Some((&COMPRESSED, z)) => {
@@ -436,9 +446,98 @@ pub(super) fn decode_within<T: serde::de::DeserializeOwned>(data: &[u8], limit: 
         }
         _ => data,
     };
+    let parsed = match parse(data, SHALLOW_DEPTH) {
+        // A remote may carry tables nested far deeper than anything else in a
+        // frame; those are read again on a thread with stack for them.
+        Err(rmp_serde::decode::Error::DepthLimitExceeded) => std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(DEEP_STACK)
+                .spawn_scoped(scope, || parse(data, DEEP_DEPTH))
+                .map_err(|e| format!("Cannot decode Play frame: {e}"))?
+                .join()
+                .map_err(|_| "Cannot decode Play frame".to_string())
+        })?,
+        other => other,
+    };
+    parsed.map_err(|e| format!("Invalid Play frame: {e}"))
+}
+
+/// MessagePack nesting of an ordinary frame.
+const SHALLOW_DEPTH: usize = 128;
+/// `Xfer` itself stops at 300 tables, each up to three MessagePack levels.
+const DEEP_DEPTH: usize = 1024;
+const DEEP_STACK: usize = 32 * 1024 * 1024;
+
+fn parse<T: serde::de::DeserializeOwned + Send>(data: &[u8], depth: usize) -> Result<T, rmp_serde::decode::Error> {
     let mut codec = rmp_serde::Deserializer::from_read_ref(data);
-    codec.set_max_depth(128);
-    T::deserialize(&mut codec).map_err(|e| format!("Invalid Play frame: {e}"))
+    codec.set_max_depth(depth);
+    T::deserialize(&mut codec)
+}
+
+/// Largest frame a guest takes from a server it does not trust.
+pub(super) const UNTRUSTED_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// What a guest removes from an unknown server's changes.
+#[derive(Default)]
+pub(super) struct Untrusted {
+    /// CoreGui, CorePackages and everything refused inside them: CoreScripts
+    /// require modules from there at their own identity.
+    client_only: HashSet<Ref>,
+}
+
+/// Luau tells bytecode from text by its first byte.
+fn is_bytecode(v: &Variant) -> bool {
+    let first = match v {
+        Variant::String(s) => s.as_bytes().first().copied(),
+        Variant::BinaryString(b) => AsRef::<[u8]>::as_ref(b).first().copied(),
+        _ => None,
+    };
+    first.is_some_and(|b| b < b' ' && !matches!(b, b'\t' | b'\n' | b'\r'))
+}
+
+fn strip_bytecode(key: &str, value: &mut Variant) {
+    if key == "Source" && is_bytecode(value) {
+        *value = Variant::String(String::new());
+    }
+}
+
+impl Untrusted {
+    pub fn screen(&mut self, changes: &mut Vec<Change>) {
+        changes.retain_mut(|change| match change {
+            Change::Create { id, parent, class, props, .. } => {
+                for (key, value) in props.iter_mut() {
+                    strip_bytecode(key, value);
+                }
+                if self.client_only.contains(parent) || class == "CoreScript" {
+                    self.client_only.insert(*id);
+                    return false;
+                }
+                if class == "CoreGui" || class == "CorePackages" {
+                    self.client_only.insert(*id);
+                }
+                true
+            }
+            Change::Refresh(id, _, props) => {
+                for (key, value) in props.iter_mut() {
+                    strip_bytecode(key, value);
+                }
+                !self.client_only.contains(id)
+            }
+            Change::Set(id, key, value) => {
+                if let Some(value) = value {
+                    strip_bytecode(key, value);
+                }
+                !self.client_only.contains(id)
+            }
+            Change::Parent(id, parent) => !self.client_only.contains(parent) && !self.client_only.contains(id),
+            // The same cap ParticleEmitter:Emit has in Luau.
+            Change::Particles(_, count) => {
+                *count = count.map(|n| n.min(100_000));
+                true
+            }
+            _ => true,
+        });
+    }
 }
 
 #[derive(Default)]

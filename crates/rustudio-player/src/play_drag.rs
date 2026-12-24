@@ -144,8 +144,8 @@ impl Game {
                     if moved {
                         let ray = drag::cursor_ray(p.origin, p.dir);
                         self.drag_client_event(a.det, "DragContinue", &ray, view, None, mode);
-                        if a.server {
-                            self.with_side(Side::Server, |rt, _, _| drag::motion(&rt.lua, &ray, view, mode));
+                        if let (true, Some(player)) = (a.server, self.play.as_ref().map(|s| s.player)) {
+                            self.with_side(Side::Server, |rt, _, _| drag::motion(&rt.lua, player, &ray, view, mode));
                         }
                         ACTIVE.with(|x| *x.borrow_mut() = Some(Active { last: (p.origin, p.dir), view, ..a }));
                     }
@@ -153,8 +153,8 @@ impl Game {
                 if released {
                     let ray = drag::cursor_ray(a.last.0, a.last.1);
                     self.drag_client_event(a.det, "DragEnd", &ray, a.view, None, mode);
-                    if a.server {
-                        self.with_side(Side::Server, |rt, _, _| drag::end(&rt.lua));
+                    if let (true, Some(player)) = (a.server, self.play.as_ref().map(|s| s.player)) {
+                        self.with_side(Side::Server, |rt, _, _| drag::end(&rt.lua, player));
                     }
                     ACTIVE.with(|x| *x.borrow_mut() = None);
                     let _ = a.part;
@@ -324,16 +324,19 @@ impl Game {
         }
         let ray = drag::cursor_ray(origin, dir);
         let view = view.orthonormalized();
+        // The sender's own drag, never anyone else's.
+        let Some(player) = self.play.as_ref().map(|s| s.player) else { return };
         self.with_side(Side::Server, |rt, _, _| {
-            let _ = drag::motion(&rt.lua, &ray, view, mode);
+            let _ = drag::motion(&rt.lua, player, &ray, view, mode);
             rt.dispatch();
         });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn apply_peer_drag_end(&mut self) {
+        let Some(player) = self.play.as_ref().map(|s| s.player) else { return };
         self.with_side(Side::Server, |rt, _, _| {
-            let _ = drag::end(&rt.lua);
+            let _ = drag::end(&rt.lua, player);
             rt.dispatch();
         });
     }

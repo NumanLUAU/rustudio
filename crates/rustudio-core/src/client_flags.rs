@@ -297,6 +297,9 @@ fn apply_refresh(current: &RwLock<Option<Loaded>>, file: &Path, overrides: &Path
 
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch() -> Result<Vec<u8>, String> {
+    if crate::assets::offline() {
+        return Err("offline".into());
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
         .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))

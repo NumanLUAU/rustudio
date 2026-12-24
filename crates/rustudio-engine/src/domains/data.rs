@@ -241,11 +241,130 @@ fn local_datastore_file(_lua: &Lua) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Where an exported server keeps its DataStores and MessagingService, shared
+/// by every process that opens the same one. The editor installs none.
+pub trait LocalBackend: Send + Sync {
+    /// A record and its revision.
+    fn get(&self, bucket: &str, key: &str) -> Result<Option<(String, u64)>, String>;
+    /// Every (key, value) in `bucket`.
+    fn list(&self, bucket: &str) -> Result<Vec<(String, String)>, String>;
+    /// All the writes or none, atomically across processes. False if a
+    /// record's revision is not the expected one.
+    fn commit(&self, writes: &[LocalWrite]) -> Result<bool, String>;
+    /// A number no other caller gets.
+    fn sequence(&self) -> Result<u64, String>;
+    fn publish(&self, topic: &str, message: &str) -> Result<(), String>;
+    /// The id of the newest message, 0 if there is none.
+    fn latest_message(&self) -> Result<u64, String>;
+    /// (id, topic, message) after `after`, oldest first.
+    fn messages_after(&self, after: u64) -> Result<Vec<(u64, String, String)>, String>;
+}
+
+pub struct LocalWrite {
+    pub bucket: String,
+    pub key: String,
+    /// None removes the record.
+    pub value: Option<String>,
+    /// Some(0): the record must not exist. None: no check.
+    pub expected: Option<u64>,
+}
+
+static LOCAL_BACKEND: std::sync::OnceLock<std::sync::Arc<dyn LocalBackend>> = std::sync::OnceLock::new();
+
+/// Set once, before Play starts. DataStores then stay local whatever the
+/// universe.
+pub fn set_local_backend(backend: std::sync::Arc<dyn LocalBackend>) -> bool {
+    LOCAL_BACKEND.set(backend).is_ok()
+}
+
+/// Whether local data is saved to disk rather than dropped when Play ends.
+pub fn has_local_backend() -> bool {
+    LOCAL_BACKEND.get().is_some()
+}
+
+fn backend_table(lua: &Lua, backend: std::sync::Arc<dyn LocalBackend>) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let b = backend.clone();
+    table.set(
+        "get",
+        lua.create_function(move |_, (bucket, key): (String, String)| {
+            Ok(match b.get(&bucket, &key).map_err(err)? {
+                Some((value, revision)) => (Some(value), Some(revision)),
+                None => (None, None),
+            })
+        })?,
+    )?;
+    let b = backend.clone();
+    table.set(
+        "list",
+        lua.create_function(move |lua, bucket: String| {
+            let rows = lua.create_table()?;
+            for (key, value) in b.list(&bucket).map_err(err)? {
+                let row = lua.create_table()?;
+                row.set("key", key)?;
+                row.set("value", value)?;
+                rows.push(row)?;
+            }
+            Ok(rows)
+        })?,
+    )?;
+    let b = backend.clone();
+    table.set(
+        "commit",
+        lua.create_function(move |_, writes: Vec<Table>| {
+            let writes = writes
+                .iter()
+                .map(|w| {
+                    Ok(LocalWrite {
+                        bucket: w.get("bucket")?,
+                        key: w.get("key")?,
+                        value: w.get("value")?,
+                        expected: w.get("revision")?,
+                    })
+                })
+                .collect::<mlua::Result<Vec<_>>>()?;
+            b.commit(&writes).map_err(err)
+        })?,
+    )?;
+    let b = backend.clone();
+    table.set("sequence", lua.create_function(move |_, ()| b.sequence().map_err(err))?)?;
+    let b = backend.clone();
+    table.set(
+        "publish",
+        lua.create_function(move |_, (topic, message): (String, String)| b.publish(&topic, &message).map_err(err))?,
+    )?;
+    let b = backend.clone();
+    table.set("latest", lua.create_function(move |_, ()| b.latest_message().map_err(err))?)?;
+    table.set(
+        "after",
+        lua.create_function(move |lua, after: u64| {
+            let rows = lua.create_table()?;
+            for (id, topic, message) in backend.messages_after(after).map_err(err)? {
+                let row = lua.create_table()?;
+                row.set("id", id)?;
+                row.set("topic", topic)?;
+                row.set("message", message)?;
+                rows.push(row)?;
+            }
+            Ok(rows)
+        })?,
+    )?;
+    Ok(table)
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let universe = PLAY_UNIVERSE.load(std::sync::atomic::Ordering::Relaxed);
-    install_mode(lua, local_mode_for(universe))
+    install_mode(lua, LOCAL_BACKEND.get().is_some() || local_mode_for(universe))
 }
 fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
+    install_with(lua, local_mode, LOCAL_BACKEND.get().cloned())
+}
+fn install_with(
+    lua: &Lua,
+    local_mode: bool,
+    backend: Option<std::sync::Arc<dyn LocalBackend>>,
+) -> mlua::Result<()> {
+    let backend = backend.map(|b| backend_table(lua, b)).transpose()?;
     lua.set_app_data(State::default());
     lua.set_app_data(budget::Budget::default());
     let create = lua.create_function(|lua, class: String| {
@@ -262,7 +381,7 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     let decode = lua
         .load("return function(s) return game:GetService('HttpService'):JSONDecode(s) end")
         .eval::<mlua::Function>()?;
-    let persist_path = local_mode.then(|| local_datastore_file(lua)).flatten();
+    let persist_path = (local_mode && backend.is_none()).then(|| local_datastore_file(lua)).flatten();
     let (io_load, io_save): (Value, Value) = if let Some(path) = persist_path {
         let load_path = path.clone();
         let save_path = path;
@@ -299,7 +418,7 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     )?;
     lua.load(local::SOURCE)
         .set_name("=rustudio.data.local")
-        .call::<()>((local_mode, create.clone(), key_props, io_load, io_save, encode.clone(), decode))?;
+        .call::<()>((local_mode, create.clone(), key_props, io_load, io_save, encode.clone(), decode.clone(), backend.clone()))?;
     let register =
         lua.create_function(
             |lua,
@@ -323,7 +442,7 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     let messaging_local = local_mode || PLAY_UNIVERSE.load(std::sync::atomic::Ordering::Relaxed) == 0;
     lua.load(messaging::SOURCE)
         .set_name("=rustudio.data.messaging")
-        .call::<()>((messaging_local, create.clone(), encode, server.clone(), remote))?;
+        .call::<()>((messaging_local, create.clone(), encode, server.clone(), remote, backend, decode))?;
     // ConfigSnapshot.Error / Outdated go onto the instance as typed
     // properties (store::store_metadata); anything else stays in the table.
     let properties = lua.create_function(|lua, (obj, props): (crate::runtime::LInst, Table)| {
@@ -565,6 +684,147 @@ shared.__snapshot_done=true
         });
         assert!(local_mode_for(uid));
         experience_security::clear_security();
+    }
+
+    #[derive(Default)]
+    struct MemoryBackend(std::sync::Mutex<MemoryData>);
+    #[derive(Default)]
+    struct MemoryData {
+        records: std::collections::BTreeMap<(String, String), (String, u64)>,
+        sequence: u64,
+        messages: Vec<(String, String)>,
+        /// Commits to refuse, as if another process had written first.
+        refuse: u32,
+    }
+    impl LocalBackend for MemoryBackend {
+        fn get(&self, bucket: &str, key: &str) -> Result<Option<(String, u64)>, String> {
+            Ok(self.0.lock().unwrap().records.get(&(bucket.into(), key.into())).cloned())
+        }
+        fn list(&self, bucket: &str) -> Result<Vec<(String, String)>, String> {
+            let d = self.0.lock().unwrap();
+            Ok(d.records.iter().filter(|(k, _)| k.0 == bucket).map(|(k, v)| (k.1.clone(), v.0.clone())).collect())
+        }
+        fn commit(&self, writes: &[LocalWrite]) -> Result<bool, String> {
+            let mut d = self.0.lock().unwrap();
+            if d.refuse > 0 {
+                d.refuse -= 1;
+                return Ok(false);
+            }
+            let moved = writes.iter().any(|w| {
+                let now = d.records.get(&(w.bucket.clone(), w.key.clone())).map_or(0, |r| r.1);
+                w.expected.is_some_and(|e| e != now)
+            });
+            if moved {
+                return Ok(false);
+            }
+            for w in writes {
+                let id = (w.bucket.clone(), w.key.clone());
+                match &w.value {
+                    Some(value) => {
+                        d.sequence += 1;
+                        let revision = d.sequence;
+                        d.records.insert(id, (value.clone(), revision));
+                    }
+                    None => {
+                        d.records.remove(&id);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        fn sequence(&self) -> Result<u64, String> {
+            let mut d = self.0.lock().unwrap();
+            d.sequence += 1;
+            Ok(d.sequence)
+        }
+        fn publish(&self, topic: &str, message: &str) -> Result<(), String> {
+            self.0.lock().unwrap().messages.push((topic.into(), message.into()));
+            Ok(())
+        }
+        fn latest_message(&self) -> Result<u64, String> {
+            Ok(self.0.lock().unwrap().messages.len() as u64)
+        }
+        fn messages_after(&self, after: u64) -> Result<Vec<(u64, String, String)>, String> {
+            let d = self.0.lock().unwrap();
+            Ok(d.messages.iter().enumerate().skip(after as usize).map(|(i, m)| (i as u64 + 1, m.0.clone(), m.1.clone())).collect())
+        }
+    }
+
+    #[test]
+    fn shared_backend_retries_conflicts_and_crosses_runtimes() {
+        use crate::runtime::{RunMode, Runtime};
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+        let backend = std::sync::Arc::new(MemoryBackend::default());
+        let start = |src: &str| {
+            let mut d = Document::new_place();
+            let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+            let script = d.dom.insert(parent, InstanceBuilder::new("Script").with_property("Source", src.to_string()));
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Run));
+            rt.bind_globals().unwrap();
+            install_with(&rt.lua, true, Some(backend.clone())).unwrap();
+            rt.run_script(script);
+            for _ in 0..10 {
+                rt.step(0.1);
+            }
+            rt
+        };
+        let passed = |rt: &Runtime| {
+            let ok = rt.lua.globals().get::<Table>("shared").unwrap().get::<Option<bool>>("ok").unwrap();
+            let out = rt.world_mut().unwrap().output.clone();
+            assert_eq!(ok, Some(true), "{out:?}");
+        };
+
+        let listener = start(r#"
+            shared.got = {}
+            game:GetService('MessagingService'):SubscribeAsync('news', function(m) table.insert(shared.got, m.Data.n) end)
+            shared.ok = true
+        "#);
+        passed(&listener);
+
+        let writer = start(r#"
+            local dss = game:GetService('DataStoreService')
+            local ds = dss:GetDataStore('coins')
+            local ods = dss:GetOrderedDataStore('top')
+            assert(ds:IncrementAsync('p', 5) == 5)
+            ds:SetAsync('q', { n = 1 })
+            ods:SetAsync('a', 3)
+            assert(ods:IncrementAsync('a', 4) == 7)
+            ods:SetAsync('b', 100)
+            game:GetService('MessagingService'):PublishAsync('news', { n = 42 })
+            shared.ok = true
+        "#);
+        passed(&writer);
+
+        backend.0.lock().unwrap().refuse = 2;
+        let other = start(r#"
+            local dss = game:GetService('DataStoreService')
+            local ds = dss:GetDataStore('coins')
+            local calls = 0
+            local value = ds:UpdateAsync('p', function(old) calls += 1 return old + 1 end)
+            assert(value == 6 and calls == 3, calls)
+            assert(ds:GetAsync('p') == 6)
+            assert(ds:UpdateAsync('p', function() return nil end) == nil)
+            assert(ds:RemoveAsync('q').n == 1 and ds:GetAsync('q') == nil)
+            for i = 1, 40 do ds:SetAsync('many', i) end
+            assert(#ds:ListVersionsAsync('many'):GetCurrentPage() == 25 and ds:GetAsync('many') == 40)
+            local keys = ds:ListKeysAsync('', 50, nil, true):GetCurrentPage()
+            assert(#keys == 2 and keys[1].KeyName == 'many' and keys[2].KeyName == 'p')
+            assert(dss:ListDataStoresAsync():GetCurrentPage()[1].DataStoreName == 'coins')
+            local ods = dss:GetOrderedDataStore('top')
+            local rows = ods:GetSortedAsync(false, 10):GetCurrentPage()
+            assert(rows[1].key == 'b' and rows[2].value == 7)
+            assert(ods:RemoveAsync('b') == 100 and ods:GetAsync('b') == nil)
+            shared.ok = true
+        "#);
+        passed(&other);
+
+        for _ in 0..10 {
+            listener.step(0.1);
+        }
+        let got = listener.lua.globals().get::<Table>("shared").unwrap().get::<Vec<i64>>("got").unwrap();
+        assert_eq!(got, vec![42]);
     }
 
     #[test]

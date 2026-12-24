@@ -31,4 +31,5 @@ snapshot_inputs! {
     topbar_off: bool, topbar_inset: Option<LRect>,
     desc_rig: HashMap<Ref, bool>, persistent_players: HashMap<Ref, HashSet<Ref>>,
     destroyed: HashSet<Ref>, core_scripts: rustudio_core::core_scripts::Installed,
+    untrusted_server: bool,
 }

@@ -138,6 +138,8 @@ cargo build --release
 - **Web:** see [docs/WEB.md](docs/WEB.md) (`wasi-sdk` + `trunk`).
 - **Standalone player:** not included in release downloads; build it with
   `cargo build -p rustudio-player`.
+- **Standalone games:** export a place as a hub game file or a single-player
+  executable; see [docs/STANDALONE.md](docs/STANDALONE.md).
 
 ### Studio content
 

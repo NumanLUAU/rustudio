@@ -425,6 +425,7 @@ pub const FILE: &[M] = &[
     I("Export as .obj", "", "export_obj"),
     I("Export as glTF", "", "export_gltf"),
     I("Export Model and Assets (.zip)…", "", "export_bundle"),
+    I("Export Standalone Game…", "", "export_game"),
     S,
     I("Save to File", "", "save"),
     I("Save to File As", "Ctrl+Shift+S", "save_as"),

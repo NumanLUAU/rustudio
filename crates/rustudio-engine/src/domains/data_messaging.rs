@@ -4,7 +4,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("SubscribeAsync", "MessagingService"),
 ];
 pub const SOURCE: &str = r###"
-local localMode, create, jsonEncode, isServer, remote = ...
+local localMode, create, jsonEncode, isServer, remote, bus, jsonDecode = ...
 local M=__rs_lua_methods
 local channels={}
 local function server()
@@ -24,12 +24,35 @@ local function channel(t)
     if not channels[t] then channels[t]=create('BindableEvent') end
     return channels[t]
 end
+-- With a shared backend every server process, this one included, reads the
+-- published messages back from it.
+local cursor
+local function follow()
+    if cursor then return end
+    cursor=bus.latest()
+    task.spawn(function()
+        while true do
+            task.wait(0.2)
+            local ok,rows=pcall(bus.after,cursor)
+            if ok then
+                for _,row in ipairs(rows) do
+                    cursor=row.id
+                    if channels[row.topic] then
+                        local decoded,message=pcall(jsonDecode,row.message)
+                        if decoded then channels[row.topic]:Fire(message) end
+                    end
+                end
+            end
+        end
+    end)
+end
 local priorSubscribe=M.SubscribeAsync
 M.SubscribeAsync=function(self,t,callback)
     if self.ClassName~='MessagingService' then if priorSubscribe then return priorSubscribe(self,t,callback)end;error('Unsupported SubscribeAsync receiver',0)end
     if type(callback)~='function' then error('Unable to cast '..(type(callback)=='number' and 'double' or type(callback))..' to Function',0) end
     server();topic(t);task.wait()
     if not localMode then return remote.subscribe(t,function(message)callback(copy(message))end) end
+    if bus then follow() end
     return channel(t).Event:Connect(function(message)callback(copy(message))end)
 end
 local priorPublish=M.PublishAsync
@@ -50,6 +73,7 @@ M.PublishAsync=function(self,t,value)
     if #bytes>1024 then error('MessagingService:PublishAsync(): Cannot publish, data exceeded 1kb',0)end
     local value=copy(value);task.wait()
     if not localMode then return remote.publish(t,value) end
+    if bus then bus.publish(t,jsonEncode({Data=value,Sent=os.time()}));return end
     if channels[t] then channels[t]:Fire({Data=value,Sent=os.time()})end
 end
 "###;

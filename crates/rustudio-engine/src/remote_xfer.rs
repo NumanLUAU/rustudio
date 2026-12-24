@@ -890,6 +890,34 @@ pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Re
     })
 }
 
+/// Roughly what `x` holds in memory here. A nil is one byte on the wire and a
+/// whole `Xfer` once decoded, so limits on a peer's values use this.
+pub fn memory_bytes(x: &Xfer) -> usize {
+    std::mem::size_of::<Xfer>()
+        + match x {
+            Xfer::Array(items) => items.iter().map(memory_bytes).sum(),
+            Xfer::Dict(items) => items.iter().map(|(k, v)| k.len() + 16 + memory_bytes(v)).sum(),
+            Xfer::Str(s) | Xfer::Buffer(s) => s.len(),
+            Xfer::Nil | Xfer::Bool(_) | Xfer::Num(_) => 0,
+            other => wire_xfer_bytes(other),
+        }
+}
+
+/// Cleans a value an untrusted client sent. An EnumItem must be one that
+/// exists (its name is looked up here); anything else becomes nil, so no text
+/// the client picked is interned or cached for the life of the process.
+pub fn scrub_untrusted(x: &mut Xfer) {
+    match x {
+        Xfer::EnumItem(e) => match LEnumItem::from_value(&e.enum_type, e.value) {
+            Some(real) => **e = real,
+            None => *x = Xfer::Nil,
+        },
+        Xfer::Array(items) => items.iter_mut().for_each(scrub_untrusted),
+        Xfer::Dict(items) => items.iter_mut().for_each(|(_, v)| scrub_untrusted(v)),
+        _ => {}
+    }
+}
+
 // --------------------------------------------------- Wire Size & Unreliable Limits
 
 #[inline]

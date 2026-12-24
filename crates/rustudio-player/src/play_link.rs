@@ -20,6 +20,7 @@
 //! - Unreliable messages up to 1200 bytes travel as QUIC unreliable datagrams when the
 //!   path MTU permits, falling back to the reliable stream otherwise.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -97,6 +98,74 @@ const CLOSE_PROTOCOL_ERROR: u32 = 4;
 const CLOSE_SHUTDOWN: u32 = 5;
 const CLOSE_WRONG_VERSION: u32 = 6;
 
+/// Limits for a listener that faces the internet (an exported game server).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PublicLimits {
+    /// Open and pre-auth connections from one address (IPv6: one /64).
+    pub per_source: usize,
+    /// Connections open at once.
+    pub total: usize,
+    /// Largest reliable frame a peer may send.
+    pub max_frame: usize,
+}
+
+#[derive(Clone)]
+struct Admission {
+    bearer_key: [u8; BEARER_KEY_LEN],
+    preauth_timeout: Duration,
+    max_preauth: usize,
+    max_connections: usize,
+    max_inbound_frame: usize,
+    /// Set for public listeners, which also validate source addresses.
+    sources: Option<(Arc<Sources>, usize)>,
+}
+
+#[derive(Default)]
+struct Sources(Mutex<HashMap<IpAddr, usize>>);
+
+/// One source's claim on a connection, released when the link is dropped.
+struct SourceSlot {
+    sources: Arc<Sources>,
+    key: IpAddr,
+}
+
+/// An IPv6 host usually holds a whole /64.
+fn source_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(octets.into())
+        }
+        v4 => v4,
+    }
+}
+
+impl Sources {
+    fn claim(self: &Arc<Self>, ip: IpAddr, limit: usize) -> Option<SourceSlot> {
+        let key = source_key(ip);
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let count = map.entry(key).or_insert(0);
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(SourceSlot { sources: Arc::clone(self), key })
+    }
+}
+
+impl Drop for SourceSlot {
+    fn drop(&mut self) {
+        let mut map = self.sources.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Private playtest QUIC listener.
 ///
 /// Dropping a `Listener` immediately stops accepting new peers while keeping any
@@ -132,14 +201,52 @@ impl Listener {
         preauth_timeout: Duration,
         max_concurrent_preauth: usize,
     ) -> Result<Self, String> {
-        let udp = UdpSocket::bind(addr).map_err(|e| format!("failed to bind UDP socket: {e}"))?;
-
         let (cert_der, key_der, cert_pin) = generate_ephemeral_cert()?;
         let mut bearer_key = [0u8; BEARER_KEY_LEN];
         rand::rngs::OsRng.fill_bytes(&mut bearer_key);
-        let invite = InviteSecret::encode(&cert_pin, &bearer_key);
+        let admission = Admission {
+            bearer_key,
+            preauth_timeout,
+            max_preauth: max_concurrent_preauth.max(1),
+            max_connections: MAX_CONCURRENT_CONNECTIONS,
+            max_inbound_frame: MAX_RELIABLE_MSG_BYTES,
+            sources: None,
+        };
+        Self::start(addr, cert_der, key_der, cert_pin, admission)
+    }
 
-        let server_config = build_server_config(cert_der, key_der, max_concurrent_preauth.max(1))?;
+    /// Bind with a long-lived certificate (DER, PKCS#8 key) and admission key,
+    /// for a server whose clients pinned both when they were exported.
+    pub(crate) fn bind_identity(
+        addr: SocketAddr,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        key: [u8; BEARER_KEY_LEN],
+        limits: PublicLimits,
+    ) -> Result<Self, String> {
+        let cert_pin = sha256(&cert_der);
+        let admission = Admission {
+            bearer_key: key,
+            preauth_timeout: DEFAULT_PREAUTH_TIMEOUT,
+            max_preauth: MAX_CONCURRENT_PREAUTH,
+            max_connections: limits.total.max(1),
+            max_inbound_frame: limits.max_frame.min(MAX_RELIABLE_MSG_BYTES),
+            sources: Some((Arc::default(), limits.per_source.max(1))),
+        };
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
+        Self::start(addr, CertificateDer::from(cert_der), key_der, cert_pin, admission)
+    }
+
+    fn start(
+        addr: SocketAddr,
+        cert_der: CertificateDer<'static>,
+        key_der: PrivateKeyDer<'static>,
+        cert_pin: [u8; CERT_PIN_LEN],
+        admission: Admission,
+    ) -> Result<Self, String> {
+        let udp = UdpSocket::bind(addr).map_err(|e| format!("failed to bind UDP socket: {e}"))?;
+        let invite = InviteSecret::encode(&cert_pin, &admission.bearer_key);
+        let server_config = build_server_config(cert_der, key_der, admission.max_preauth)?;
         let runtime = RuntimeHost::spawn("rustudio-play-srv", udp, Some(server_config))?;
         let local_addr = runtime
             .endpoint
@@ -155,9 +262,7 @@ impl Listener {
         let wrong_version = Arc::new(AtomicBool::new(false));
         runtime.handle.spawn(run_accept_loop(
             endpoint,
-            bearer_key,
-            preauth_timeout,
-            max_concurrent_preauth.max(1),
+            admission,
             accept_stop_rx,
             accepted_tx,
             active_writers,
@@ -243,6 +348,34 @@ impl Link {
         self.channels.connection.rtt()
     }
 
+    pub(crate) fn peer_ip(&self) -> IpAddr {
+        self.channels.connection.remote_address().ip()
+    }
+
+    /// Connect to a [`Listener::bind_identity`] server.
+    pub(crate) fn connect_pinned(
+        addr: SocketAddr,
+        cert_pin: [u8; CERT_PIN_LEN],
+        key: [u8; BEARER_KEY_LEN],
+    ) -> Result<Self, String> {
+        Self::connect(addr, &InviteSecret::encode(&cert_pin, &key).0)
+    }
+
+    /// Connect before the server's certificate is known, and return its
+    /// SHA-256. The server has proved it holds that certificate's key; the
+    /// caller decides whether it is the right one before sending anything.
+    pub(crate) fn connect_any(
+        addr: SocketAddr,
+        key: [u8; BEARER_KEY_LEN],
+        max_frame: usize,
+    ) -> Result<(Self, [u8; CERT_PIN_LEN]), String> {
+        let seen: Arc<Mutex<Option<[u8; CERT_PIN_LEN]>>> = Arc::default();
+        let config = build_client_config(None, Arc::clone(&seen))?;
+        let link = Self::connect_config(AUTH_MAGIC, addr, config, key, max_frame, DEFAULT_CONNECT_TIMEOUT)?;
+        let pin = seen.lock().unwrap_or_else(|e| e.into_inner()).take();
+        Ok((link, pin.ok_or("the server sent no certificate")?))
+    }
+
     /// Connect to a playtest [`Listener`] at `addr`, pinning its certificate and presenting
     /// the bearer admission key from `invite`.
     pub fn connect(addr: SocketAddr, invite: &str) -> Result<Self, String> {
@@ -260,8 +393,18 @@ impl Link {
         timeout: Duration,
     ) -> Result<Self, String> {
         let (expected_pin, bearer_key) = parse_invite(invite)?;
-        let client_config = build_client_config(expected_pin)?;
+        let client_config = build_client_config(Some(expected_pin), Arc::default())?;
+        Self::connect_config(magic, addr, client_config, bearer_key, MAX_RELIABLE_MSG_BYTES, timeout)
+    }
 
+    fn connect_config(
+        magic: [u8; 4],
+        addr: SocketAddr,
+        client_config: quinn::ClientConfig,
+        bearer_key: [u8; BEARER_KEY_LEN],
+        max_frame: usize,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         let bind_addr = match addr {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
@@ -282,6 +425,7 @@ impl Link {
                 magic,
                 bearer_key,
                 timeout,
+                max_frame,
                 active_writers,
                 writers_done,
             )
@@ -368,6 +512,16 @@ impl Link {
     pub(crate) fn reliable_headroom(&self) -> (usize, usize) {
         let slots = self.channels.reliable_tx.as_ref().map_or(0, |tx| tx.capacity());
         (slots, self.channels.outbound_bytes.available_permits())
+    }
+
+    /// Bytes on the outbound reliable queue that have not been written yet.
+    pub(crate) fn queued_bytes(&self) -> usize {
+        RELIABLE_QUEUE_BYTE_BUDGET - self.channels.outbound_bytes.available_permits()
+    }
+
+    /// The connection has ended, whether or not anything is left to read.
+    pub(crate) fn closed(&self) -> bool {
+        self.channels.closed.load(Ordering::Acquire) || self.channels.connection.close_reason().is_some()
     }
 
     /// Non-blocking poll for the next inbound message (reliable or unreliable).
@@ -471,6 +625,7 @@ struct LinkChannels {
     closed: Arc<AtomicBool>,
     reason: Arc<Mutex<Option<String>>>,
     stop_readers: Arc<Notify>,
+    source: Option<SourceSlot>,
 }
 
 impl LinkChannels {
@@ -659,19 +814,16 @@ impl Drop for ActiveWriterGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_accept_loop(
     endpoint: quinn::Endpoint,
-    bearer_key: [u8; BEARER_KEY_LEN],
-    preauth_timeout: Duration,
-    max_concurrent_preauth: usize,
+    admission: Admission,
     mut stop_rx: watch::Receiver<bool>,
     accepted_tx: mpsc::Sender<LinkChannels>,
     active_writers: Arc<AtomicUsize>,
     writers_done: Arc<Notify>,
     wrong_version: Arc<AtomicBool>,
 ) {
-    let preauth_sem = Arc::new(Semaphore::new(max_concurrent_preauth));
+    let preauth_sem = Arc::new(Semaphore::new(admission.max_preauth));
 
     loop {
         if *stop_rx.borrow() {
@@ -686,17 +838,34 @@ async fn run_accept_loop(
             },
         };
 
+        // A public listener makes the peer prove its address (a QUIC retry)
+        // first, so spoofed packets can't take another source's slots.
+        if admission.sources.is_some() && !incoming.remote_address_validated() {
+            let _ = incoming.retry();
+            continue;
+        }
         // Immediately refuse if total open connections or in-flight pre-auth handshakes
         // are saturated so slow pre-auth peers cannot exhaust memory or block players.
-        if endpoint.open_connections() >= MAX_CONCURRENT_CONNECTIONS {
+        if endpoint.open_connections() >= admission.max_connections {
             incoming.refuse();
             continue;
         }
+        let source = match &admission.sources {
+            Some((sources, limit)) => match sources.claim(incoming.remote_address().ip(), *limit) {
+                Some(slot) => Some(slot),
+                None => {
+                    incoming.refuse();
+                    continue;
+                }
+            },
+            None => None,
+        };
         let Ok(preauth_permit) = preauth_sem.clone().try_acquire_owned() else {
             incoming.refuse();
             continue;
         };
 
+        let admission = admission.clone();
         let accepted_tx = accepted_tx.clone();
         let stop_child = stop_rx.clone();
         let active_writers = Arc::clone(&active_writers);
@@ -707,8 +876,8 @@ async fn run_accept_loop(
             let _preauth_permit = preauth_permit;
             handle_incoming_peer(
                 incoming,
-                bearer_key,
-                preauth_timeout,
+                admission,
+                source,
                 stop_child,
                 accepted_tx,
                 active_writers,
@@ -723,15 +892,15 @@ async fn run_accept_loop(
 #[allow(clippy::too_many_arguments)]
 async fn handle_incoming_peer(
     incoming: quinn::Incoming,
-    expected_key: [u8; BEARER_KEY_LEN],
-    preauth_timeout: Duration,
+    admission: Admission,
+    source: Option<SourceSlot>,
     mut stop_rx: watch::Receiver<bool>,
     accepted_tx: mpsc::Sender<LinkChannels>,
     active_writers: Arc<AtomicUsize>,
     writers_done: Arc<Notify>,
     wrong_version: Arc<AtomicBool>,
 ) {
-    let deadline = tokio::time::Instant::now() + preauth_timeout;
+    let deadline = tokio::time::Instant::now() + admission.preauth_timeout;
 
     let connecting = match incoming.accept() {
         Ok(c) => c,
@@ -755,12 +924,20 @@ async fn handle_incoming_peer(
             conn.close(quinn::VarInt::from_u32(CLOSE_SHUTDOWN), b"listener closed");
             return;
         }
-        res = tokio::time::timeout_at(deadline, server_admit_stream(&conn, &expected_key, &accepted_tx)) => res,
+        res = tokio::time::timeout_at(deadline, server_admit_stream(&conn, &admission.bearer_key, &accepted_tx)) => res,
     };
 
     match admitted {
         Ok(Ok((send_stream, recv_stream, accept_permit))) => {
-            let channels = spawn_link_io(conn, send_stream, recv_stream, active_writers, writers_done);
+            let mut channels = spawn_link_io(
+                conn,
+                send_stream,
+                recv_stream,
+                admission.max_inbound_frame,
+                active_writers,
+                writers_done,
+            );
+            channels.source = source;
             accept_permit.send(channels);
         }
         Ok(Err(code)) => {
@@ -837,6 +1014,7 @@ async fn client_handshake(
     magic: [u8; 4],
     bearer_key: [u8; BEARER_KEY_LEN],
     timeout: Duration,
+    max_frame: usize,
     active_writers: Arc<AtomicUsize>,
     writers_done: Arc<Notify>,
 ) -> Result<LinkChannels, String> {
@@ -883,6 +1061,7 @@ async fn client_handshake(
             conn,
             send_stream,
             recv_stream,
+            max_frame.min(MAX_RELIABLE_MSG_BYTES),
             active_writers,
             writers_done,
         )),
@@ -901,6 +1080,7 @@ fn spawn_link_io(
     conn: quinn::Connection,
     mut send_stream: quinn::SendStream,
     mut recv_stream: quinn::RecvStream,
+    max_inbound_frame: usize,
     active_writers: Arc<AtomicUsize>,
     writers_done: Arc<Notify>,
 ) -> LinkChannels {
@@ -1042,7 +1222,9 @@ fn spawn_link_io(
                     res = read_frame_length(&mut recv_stream) => res,
                 };
 
-                let len = match frame_len {
+                let len = match frame_len.and_then(|len| {
+                    (len <= max_inbound_frame).then_some(len).ok_or(ReadFrameError::TooLarge)
+                }) {
                     Ok(len) => len,
                     Err(ReadFrameError::CleanEof) => {
                         record_disconnect(&closed_r, &reason_r, "peer disconnected".into());
@@ -1053,7 +1235,7 @@ fn spawn_link_io(
                         record_disconnect(
                             &closed_r,
                             &reason_r,
-                            "protocol error: frame exceeds 64 MiB limit".into(),
+                            format!("protocol error: frame exceeds the {max_inbound_frame} byte limit"),
                         );
                         conn_r.close(quinn::VarInt::from_u32(CLOSE_PROTOCOL_ERROR), b"frame too large");
                         break;
@@ -1161,6 +1343,7 @@ fn spawn_link_io(
         closed,
         reason,
         stop_readers,
+        source: None,
     }
 }
 
@@ -1308,11 +1491,16 @@ fn build_server_config(
     Ok(server_cfg)
 }
 
-fn build_client_config(expected_cert_pin: [u8; CERT_PIN_LEN]) -> Result<quinn::ClientConfig, String> {
+/// `expected` None accepts any certificate and records it in `seen`.
+fn build_client_config(
+    expected: Option<[u8; CERT_PIN_LEN]>,
+    seen: Arc<Mutex<Option<[u8; CERT_PIN_LEN]>>>,
+) -> Result<quinn::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let algs = provider.signature_verification_algorithms;
     let verifier = Arc::new(PinnedServerCertVerifier {
-        expected_sha256: expected_cert_pin,
+        expected_sha256: expected,
+        seen,
         algs,
     });
 
@@ -1335,7 +1523,8 @@ fn build_client_config(expected_cert_pin: [u8; CERT_PIN_LEN]) -> Result<quinn::C
 /// Verifies that the server presents the exact pinned leaf certificate and proves
 /// possession of its private key in the TLS 1.3 handshake.
 struct PinnedServerCertVerifier {
-    expected_sha256: [u8; CERT_PIN_LEN],
+    expected_sha256: Option<[u8; CERT_PIN_LEN]>,
+    seen: Arc<Mutex<Option<[u8; CERT_PIN_LEN]>>>,
     algs: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
@@ -1362,7 +1551,8 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
             ));
         }
         let actual = sha256(end_entity.as_ref());
-        if ct_eq(&actual, &self.expected_sha256) {
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(actual);
+        if self.expected_sha256.is_none_or(|pin| ct_eq(&actual, &pin)) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::InvalidCertificate(
@@ -1739,7 +1929,7 @@ mod tests {
                     Arc::new(quinn::TokioRuntime),
                 )
                 .unwrap();
-                ep.set_default_client_config(build_client_config(cert_pin).unwrap());
+                ep.set_default_client_config(build_client_config(Some(cert_pin), Default::default()).unwrap());
 
                 // Peer 1: completes QUIC/TLS, never opens a stream.
                 let c1 = ep.connect(addr, SERVER_SNI).unwrap().await.unwrap();
@@ -1812,7 +2002,7 @@ mod tests {
                     Arc::new(quinn::TokioRuntime),
                 )
                 .unwrap();
-                ep.set_default_client_config(build_client_config(cert_pin).unwrap());
+                ep.set_default_client_config(build_client_config(Some(cert_pin), Default::default()).unwrap());
                 let _stalled = ep.connect(addr, SERVER_SNI).unwrap().await.unwrap();
                 let _ = ready_tx.send(());
                 let _ = release_rx.recv_timeout(Duration::from_secs(2));
@@ -1938,7 +2128,7 @@ mod tests {
                 )
                 .unwrap();
                 let conn = ep
-                    .connect_with(build_client_config(cert_pin).unwrap(), addr, SERVER_SNI)
+                    .connect_with(build_client_config(Some(cert_pin), Default::default()).unwrap(), addr, SERVER_SNI)
                     .unwrap()
                     .await
                     .unwrap();
@@ -1962,10 +2152,64 @@ mod tests {
         let server = wait_accept(&listener, Duration::from_secs(2));
         let err = wait_disconnect(&server, Duration::from_secs(2));
         assert!(
-            err.contains("64 MiB") || err.contains("protocol") || err.contains("closed"),
+            err.contains("limit") || err.contains("protocol") || err.contains("closed"),
             "unexpected disconnect reason: {err}"
         );
         rogue.join().unwrap();
+    }
+
+    fn public_listener(per_source: usize, max_frame: usize) -> (Listener, [u8; 32], [u8; 16]) {
+        let (cert, key, pin) = generate_ephemeral_cert().unwrap();
+        let admission_key = [7u8; 16];
+        let limits = PublicLimits { per_source, total: 16, max_frame };
+        let listener = Listener::bind_identity(
+            loopback_v4(),
+            cert.to_vec(),
+            key.secret_der().to_vec(),
+            admission_key,
+            limits,
+        )
+        .unwrap();
+        (listener, pin, admission_key)
+    }
+
+    #[test]
+    fn pinned_identity_admits_only_the_right_pin_and_key() {
+        let (listener, pin, key) = public_listener(8, 1024);
+        assert!(Link::connect_pinned(listener.addr(), [0; 32], key).is_err());
+        assert!(Link::connect_pinned(listener.addr(), pin, [8; 16]).is_err());
+        assert!(listener.accept().is_none());
+        let client = Link::connect_pinned(listener.addr(), pin, key).unwrap();
+        let server = wait_accept(&listener, Duration::from_secs(2));
+        client.send(b"hello".to_vec(), false).unwrap();
+        assert_eq!(wait_recv(&server, Duration::from_secs(2)).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn connect_any_reports_the_certificate_and_caps_frames() {
+        let (listener, pin, key) = public_listener(8, 1024);
+        let (client, seen) = Link::connect_any(listener.addr(), key, 512).unwrap();
+        assert_eq!(seen, pin);
+        let server = wait_accept(&listener, Duration::from_secs(2));
+        server.send(vec![1; 513], false).unwrap();
+        assert!(wait_disconnect(&client, Duration::from_secs(2)).contains("limit"));
+    }
+
+    #[test]
+    fn public_listener_limits_each_source_and_frame_size() {
+        let (listener, pin, key) = public_listener(2, 1024);
+        let a = Link::connect_pinned(listener.addr(), pin, key).unwrap();
+        let sa = wait_accept(&listener, Duration::from_secs(2));
+        let _b = Link::connect_pinned(listener.addr(), pin, key).unwrap();
+        let _sb = wait_accept(&listener, Duration::from_secs(2));
+        assert!(Link::connect_pinned(listener.addr(), pin, key).is_err(), "third from one source");
+
+        a.send(vec![1; 1025], false).unwrap();
+        assert!(wait_disconnect(&sa, Duration::from_secs(2)).contains("limit"));
+        drop(sa);
+        let _c = Link::connect_pinned(listener.addr(), pin, key).expect("the slot is free again");
+        assert_eq!(source_key("::ffff:1.2.3.4".parse().unwrap()), "1.2.3.4".parse::<IpAddr>().unwrap());
+        assert_eq!(source_key("2001:db8::1".parse().unwrap()), source_key("2001:db8::ffff:2".parse().unwrap()));
     }
 
     #[test]

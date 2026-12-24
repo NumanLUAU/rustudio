@@ -390,6 +390,9 @@ fn run_internal(req: Request) -> Result<Response, String> {
     let dbg = std::env::var_os("RUSTUDIO_HTTP_DEBUG").is_some();
     let method = req.method.clone();
     let url = req.url.clone();
+    if rustudio_core::assets::offline_blocks(&url) {
+        return Err("HttpError: ConnectFail".into());
+    }
     let res = if is_roblox_domain(&req.url) {
         let _ = rustudio_core::assets::wait_for_session(Duration::from_secs(10));
         let session = rustudio_core::assets::session_client()

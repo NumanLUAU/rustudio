@@ -50,7 +50,7 @@ impl Bundle {
                 || (key.starts_with("content/studio_svg_textures/") && key.contains("/light/")))
     }
 
-    fn insert_entry(&mut self, orig_path: &str, data_vec: Vec<u8>, mobile: bool) -> bool {
+    fn insert_entry(&mut self, orig_path: &str, data: impl Into<Arc<Vec<u8>>>, mobile: bool) -> bool {
         let key = norm(orig_path);
         if key.is_empty() || Self::should_skip_mobile(&key, mobile) {
             return false;
@@ -88,7 +88,7 @@ impl Bundle {
                 }
             }
         }
-        self.files.insert(key, Arc::new(data_vec));
+        self.files.insert(key, data.into());
         true
     }
 }
@@ -471,7 +471,27 @@ pub fn install_zip_entries(
 }
 
 pub fn is_loaded() -> bool {
+    load_embedded();
     LOADED.load(Ordering::Acquire)
+}
+
+/// An exported game's "content/..." files are the whole Studio folder, so
+/// nothing is read from, or written to, one on disk.
+fn load_embedded() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    if !crate::embedded::active() {
+        return;
+    }
+    DONE.call_once(|| {
+        let Ok(mut b) = BUNDLE.write() else { return };
+        for key in crate::embedded::keys() {
+            if let (Some(rel), Some(data)) = (key.strip_prefix("content/"), crate::embedded::get(key)) {
+                b.insert_entry(rel, data, false);
+            }
+        }
+        LOADED.store(true, Ordering::Release);
+        GENERATION.fetch_add(1, Ordering::Release);
+    });
 }
 
 /// Reads a file by path relative to the Studio root (case-insensitive).
@@ -579,6 +599,9 @@ pub fn read_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
         if let Some(v) = m.get(id) {
             return Some(v);
         }
+    }
+    if let Some(v) = crate::embedded::get(&format!("asset/{id}")) {
+        return Some(v);
     }
     if !is_loaded() {
         return None;

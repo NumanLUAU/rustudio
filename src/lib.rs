@@ -123,6 +123,8 @@ mod export_progress;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_ui;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+pub mod standalone_export_ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_sync;
 pub mod properties;
@@ -329,6 +331,8 @@ tools (no window; each exits when done):
   --script PLACE PATTERN  print the scripts whose full name contains PATTERN
   --fetch-assets DIR ID…  download public assets by id into DIR
   --install-studio-content  download Studio's built-in content from Roblox's CDN
+  --export-game PLACE OUTDIR  export the place as a standalone game
+                       (run with no other argument to see its options)
   --list-plugins [--json]   the local and installed plugins rustudio would load
   --install-plugin ID       Get (free) + download a Creator Store plugin; --update-plugin ID
   --uninstall-plugin ID     remove an installed plugin from rustudio
@@ -709,6 +713,11 @@ pub fn run() -> eframe::Result<()> {
             }
         }
     }
+    // `--export-game PLACE OUTDIR`: a standalone game, then exit.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    if let Some(code) = standalone_export_ui::cli(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     // `--write-corpus DIR`: the fidelity corpus's place files, then exit.
     #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
     let mut argv: Vec<String> = std::env::args().collect();
@@ -843,10 +852,12 @@ pub fn run() -> eframe::Result<()> {
     if let Some(code) = rerun_headless() {
         std::process::exit(code);
     }
-    // First launch without a Studio install: fetch Studio's built-in content
-    // in the background (never in test runs, which must be reproducible).
+    // Without a Studio install, ask for its folder (never in test runs, which
+    // must be reproducible).
     let test_run = is_test_run(&std::env::args().collect::<Vec<_>>());
     if !test_run {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        rustudio_player::studio_prompt::ensure();
         rustudio_core::studio_content::spawn_background_install_if_missing();
     }
     let mut open: Option<PathBuf> = None;

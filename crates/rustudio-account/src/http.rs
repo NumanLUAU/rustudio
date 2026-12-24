@@ -38,10 +38,28 @@ const DEFAULT_ATTEMPT_CAP: Duration = Duration::from_secs(30);
 /// keeping `ureq`'s CONNECT proxy support, rustls TLS, pooling, and timeouts.
 pub fn agent_with_config(config: Config) -> Agent {
     let connector = ()
+        .chain(OfflineGate)
         .chain(ConnectProxyConnector::default())
         .chain(HappyEyeballsTcpConnector)
         .chain(RustlsConnector::default());
     Agent::with_parts(config, connector, DefaultResolver::default())
+}
+
+/// Refuses every connection but loopback under `RUSTUDIO_OFFLINE=1`, so an
+/// offline game reaches nothing, whichever service asked.
+#[derive(Debug)]
+struct OfflineGate;
+
+impl<In: Transport> Connector<In> for OfflineGate {
+    type Out = In;
+
+    fn connect(&self, details: &ConnectionDetails, chained: Option<In>) -> Result<Option<In>, Error> {
+        let offline = std::env::var_os("RUSTUDIO_OFFLINE").is_some_and(|v| v == "1");
+        if offline && !details.addrs.iter().all(|a| a.ip().is_loopback()) {
+            return Err(Error::Io(io::Error::new(io::ErrorKind::NotConnected, "offline (RUSTUDIO_OFFLINE=1)")));
+        }
+        Ok(chained)
+    }
 }
 
 /// TCP connector using Happy Eyeballs (RFC 8305) address interleaving and

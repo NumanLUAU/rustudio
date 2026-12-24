@@ -450,6 +450,9 @@ pub struct Editor {
     pub project_choice: Option<(PathBuf, Vec<PathBuf>)>,
     /// File > Save as Project Folder… / Project Settings… (src/project_ui.rs).
     pub project_export: Option<crate::project_ui::ExportDialog>,
+    /// File > Export Standalone Game… (src/standalone_export_ui.rs).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    pub game_export: crate::standalone_export_ui::GameExportState,
     pub project_settings: Option<crate::project_ui::SettingsDialog>,
     /// Studio plugins: the local / installed store, Manage Plugins, and the
     /// runtime they're handed to (src/plugin_store).
@@ -979,6 +982,8 @@ impl RustudioApp {
             project: None,
             project_choice: None,
             project_export: None,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            game_export: Default::default(),
             project_settings: None,
             plugin_store: crate::plugin_store::manager::PluginManager::new(
                 crate::plugin_store::Store::open(crate::plugin_store::default_root(), crate::plugin_store::default_plugins_dir(), 0),
@@ -6930,6 +6935,8 @@ impl RustudioApp {
             ed.addon_toasts_ui(&ctx);
             ed.account_window(&ctx);
             ed.cloud_windows(&ctx);
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            ed.game_export_ui(&ctx);
             if ed.game.doc.id != ed.start.doc_id {
                 ed.start.visible = false;
                 ctx.request_repaint();
@@ -6990,6 +6997,8 @@ impl RustudioApp {
                 ed.character_builder_window(&ctx);
             }
             ed.cloud_windows(&ctx);
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            ed.game_export_ui(&ctx);
             ed.mcp_windows(&ctx);
             if let Some(s) = self.layout.as_mut() {
                 if std::mem::take(&mut self.ed.ui.layout_dirty)
@@ -7451,6 +7460,8 @@ impl RustudioApp {
             ed.character_builder_window(&ctx);
         }
         ed.cloud_windows(&ctx);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        ed.game_export_ui(&ctx);
         ed.mcp_windows(&ctx);
         ed.desktop_virtual_keyboard_ui(&ctx);
         self.watchdog.stage("dock UI", "harness and screenshot readback");

@@ -51,6 +51,8 @@ libdir="$prefix/lib/rustudio"
 appdir="$prefix/share/applications"
 icondir="$prefix/share/icons/hicolor"
 sizes="16 24 32 48 64 128 256 512"
+# What File > Export Standalone Game copies; they sit beside rustudio.
+templates="rustudio-game-server rustudio-game-client rustudio-game-solo"
 
 refresh() {
     # Let the desktop notice the launcher and icons; all of these are optional.
@@ -65,6 +67,7 @@ refresh() {
 if [ "$uninstall" = 1 ]; then
     rm -f "$bindir/rustudio" "$appdir/rustudio.desktop"
     rm -f "$libdir/rustudio" "$libdir/api-dump.json"
+    for t in $templates; do rm -f "$libdir/$t"; done
     rm -rf "$libdir/plugins"
     rmdir "$libdir" 2>/dev/null || true
     for s in $sizes; do rm -f "$icondir/${s}x${s}/apps/rustudio.png"; done
@@ -82,6 +85,8 @@ if [ "$build" = 1 ]; then
         exit 1
     fi
     (cd "$repo" && "$cargo" build --release --locked --bin rustudio)
+    (cd "$repo" && "$cargo" build --release --locked -p rustudio-player \
+        --bin rustudio-game-server --bin rustudio-game-client --bin rustudio-game-solo)
 fi
 
 target=${CARGO_TARGET_DIR:-target}
@@ -102,6 +107,9 @@ mkdir -p "$bindir" "$libdir" "$appdir"
 install -m 755 "$bin" "$libdir/rustudio.new"
 mv -f "$libdir/rustudio.new" "$libdir/rustudio"
 install -m 644 "$repo/api-dump.json" "$libdir/api-dump.json"
+for t in $templates; do
+    [ ! -x "$(dirname "$bin")/$t" ] || install -m 755 "$(dirname "$bin")/$t" "$libdir/$t"
+done
 rm -rf "$libdir/plugins"
 if [ -d "$repo/plugins" ]; then
     cp -R "$repo/plugins" "$libdir/plugins"

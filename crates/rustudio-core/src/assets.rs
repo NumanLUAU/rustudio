@@ -72,6 +72,11 @@ fn track_fetch(id: &str, result: &Fetch) {
 pub type SharedClient = Arc<Mutex<Option<rustudio_account::Client>>>;
 
 pub fn content_dir() -> PathBuf {
+    // An exported game: a path under the in-memory Studio root, never a folder
+    // of the player's machine.
+    if crate::embedded::active() {
+        return Path::new(crate::studio_vfs::VFS_STUDIO_ROOT).join("content");
+    }
     if let Ok(p) = std::env::var("RUSTUDIO_CONTENT_DIR") {
         if !p.is_empty() {
             return PathBuf::from(p);
@@ -79,9 +84,9 @@ pub fn content_dir() -> PathBuf {
     }
     let link = crate::paths::data().join("rustudio/content");
     if !link.exists() {
-        // No link to a Studio install: Studio installed on this Mac, else
-        // the copy rustudio downloaded.
-        if let Some(d) = crate::paths::installed_studio().or_else(crate::studio_content::installed) {
+        // No link to a Studio install: the installed or chosen Studio, else
+        // a copy rustudio downloaded earlier.
+        if let Some(d) = crate::default_scripts::studio_dir() {
             return d.join("content");
         }
     }
@@ -106,6 +111,20 @@ pub fn offline() -> bool {
     std::env::var_os("RUSTUDIO_OFFLINE").is_some_and(|v| v == "1")
 }
 
+/// Whether offline mode refuses this web address. Loopback stays reachable.
+pub fn offline_blocks(url: &str) -> bool {
+    offline() && !loopback_url(url)
+}
+
+fn loopback_url(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    host == "[::1]"
+        || host.starts_with("[::1]:")
+        || matches!(host.split(':').next(), Some("127.0.0.1" | "localhost"))
+}
+
 fn offline_unavailable(id: u64) -> String {
     format!("offline (RUSTUDIO_OFFLINE=1): asset {id} is not in the cache or the local asset store")
 }
@@ -113,6 +132,9 @@ fn offline_unavailable(id: u64) -> String {
 /// An optional local asset store: a folder of `<id>` or `<id>.<ext>` files,
 /// named by `RUSTUDIO_LOCAL_ASSETS`. Off unless that is set. Read only.
 pub fn local_assets_dir() -> Option<PathBuf> {
+    if crate::embedded::active() {
+        return None;
+    }
     // (or the rustudio option: crates/rustudio-core/src/rustudio_settings.rs)
     crate::rustudio_settings::local_assets()
 }
@@ -204,12 +226,26 @@ pub fn local_only_asset_path(id: u64) -> Option<PathBuf> {
     local_store_path(id).or_else(|| asset_source_path(id))
 }
 
+/// An asset packed into the exported game, held in memory.
+pub fn embedded_asset(a: AssetRef) -> Option<Arc<Vec<u8>>> {
+    if !crate::embedded::active() {
+        return None;
+    }
+    crate::embedded::get(&match a.version {
+        Some(v) => format!("asset/{}_v{v}", a.id),
+        None => format!("asset/{}", a.id),
+    })
+}
+
 /// Non-blocking lookup of already-local or on-disk cached asset bytes.
 pub fn cached_bytes(id: &str, doc_dir: Option<&std::path::Path>) -> Option<Vec<u8>> {
     if let Some(b) = generated(id) {
         return Some((*b).clone());
     }
     if let Some(a) = asset_ref(id) {
+        if let Some(b) = embedded_asset(a) {
+            return Some((*b).clone());
+        }
         if let Some(b) = local_asset(a.id) {
             return Some(b.to_vec());
         }
@@ -237,6 +273,9 @@ fn ledger_path(id: u64) -> Option<PathBuf> {
 /// Takes either the ledger's shape (objects with `assetId` + `path`) or plain
 /// `"id": "path"` pairs. Only files that exist count.
 fn path_map(cache: &PathMap, file: &Path) -> Option<Arc<HashMap<u64, PathBuf>>> {
+    if crate::embedded::active() {
+        return None;
+    }
     let mtime = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
     let mut guard = cache.lock().ok()?;
     if guard.as_ref().is_none_or(|(p, t, _)| p != file || *t != mtime) {
@@ -391,6 +430,7 @@ fn legacy_table(content: &Path) -> HashMap<String, u64> {
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| l.split_once('\t'))
         .filter(|(p, _)| !content.join(p).is_file() && !platform.as_ref().is_some_and(|d| d.join(p).is_file()))
+        .filter(|(p, _)| !crate::embedded::active() || crate::studio_vfs::read_uri(&format!("rbxasset://{p}")).is_none())
         .filter_map(|(p, id)| Some((p.to_ascii_lowercase(), id.trim().parse().ok()?)))
         .collect()
 }
@@ -468,6 +508,11 @@ pub(crate) fn content_file(content: &Path, rest: &str) -> Option<(PathBuf, PathB
 /// A local file for a non-cloud content id.
 pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
     let id = id.trim();
+    // An exported game has no files: rbxasset:// is served from memory
+    // (studio_vfs::read_uri) and place content never reads the player's disk.
+    if crate::embedded::active() {
+        return None;
+    }
     if let Some(rest) = strip_rbxasset_prefix(id) {
         let rest_norm = normalize_rbxasset(rest);
         let rest = rest_norm.as_str();
@@ -2055,7 +2100,8 @@ pub fn wait_for_session(max: std::time::Duration) -> bool {
 /// Whether an asset can be had: already on disk, or a session can fetch it
 /// (never in offline mode: there the cache and the local store are all).
 pub fn reachable(id: u64) -> bool {
-    cache_path(AssetRef { id, version: None }).exists()
+    embedded_asset(AssetRef { id, version: None }).is_some()
+        || cache_path(AssetRef { id, version: None }).exists()
         || local_asset_path(id).is_some()
         || (!offline() && session_client().is_some())
 }
@@ -2827,7 +2873,7 @@ pub fn prescan_document_assets(doc: &crate::doc::Document) {
     let uncached: Vec<AssetRef> = all
         .into_iter()
         .filter(|&a| {
-            if refused(a.id).is_some() || local_store_path(a.id).is_some() {
+            if refused(a.id).is_some() || local_store_path(a.id).is_some() || embedded_asset(a).is_some() {
                 return false;
             }
             let key = LocationKey {
@@ -3139,6 +3185,9 @@ fn content_blocking_inner(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String>
         return Ok(b);
     }
     if let Some(a) = asset_ref(id) {
+        if let Some(b) = embedded_asset(a) {
+            return Ok(b);
+        }
         return public_cached(a.id);
     }
     match resolve(id, None) {
@@ -3228,6 +3277,9 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         }
         Some(PrefetchState::Pending) => return Fetch::Pending,
         None => {}
+    }
+    if let Some(b) = embedded_asset(AssetRef { id, version: None }) {
+        return Fetch::Ready(b);
     }
     let a = AssetRef { id, version: None };
     // (a local store file isn't "on disk" here: Roblox's copy comes first)
@@ -4118,6 +4170,9 @@ impl AssetStore {
     fn fetch_inner(&mut self, a: AssetRef) -> Fetch {
         if let Some(b) = self.memory.get(&a) {
             return Fetch::Ready(b.clone());
+        }
+        if let Some(b) = embedded_asset(a) {
+            return Fetch::Ready(b);
         }
         if let Some(b) = crate::studio_vfs::read_rbx_asset(a.id) {
             #[cfg(target_arch = "wasm32")]
@@ -7026,6 +7081,16 @@ mod tests {
                 .to_string(),
             "Authentication required"
         );
+    }
+
+    #[test]
+    fn only_loopback_stays_reachable_offline() {
+        for url in ["http://127.0.0.1:5/x", "ws://localhost/", "https://[::1]:1", "http://a@localhost"] {
+            assert!(super::loopback_url(url), "{url}");
+        }
+        for url in ["https://apis.roblox.com", "http://localhost.evil.com/", "http://127.0.0.1@evil.com/", "http://evil.com/?h=localhost"] {
+            assert!(!super::loopback_url(url), "{url}");
+        }
     }
 
     #[test]
